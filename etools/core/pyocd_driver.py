@@ -7,6 +7,7 @@ Emits structured ProgressInfo events for UI progress bars.
 
 from __future__ import annotations
 
+import gc
 import time
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from etools.core.probe import ProbeDriver
 from etools.core.probe_errors import (
     ProbeDisconnected,
     ProbeOperationError,
+    ProbePackMissing,
     ProbeTargetAbsent,
     classify_probe_error,
     target_is_absent,
@@ -81,6 +83,22 @@ def _looks_like_valid_uid(raw: bytes) -> bool:
     return nonzero >= len(raw) // 2
 
 
+def contiguous_span(spans: list[tuple[int, int]], base: int, size: int) -> tuple[int, int]:
+    """(base, size) of the flash that includes *base* once adjacent banks are joined.
+
+    Dual-bank chips (STM32H743: 2 x 1 MiB) are listed as separate regions, so a single
+    region under-reports the flash the user can program and read.
+    """
+    start, end = base, base + size
+    by_start = {a: n for a, n in spans if n > 0}
+    by_end = {a + n: a for a, n in spans if n > 0}
+    while end in by_start:
+        end += by_start[end]
+    while start in by_end:
+        start = by_end[start]
+    return start, end - start
+
+
 class PyOCDDriver(ProbeDriver):
     """Drive MCU operations through pyOCD sessions."""
 
@@ -98,6 +116,19 @@ class PyOCDDriver(ProbeDriver):
     def session(self) -> Any:
         """Active pyOCD Session or None."""
         return self._session if self.connected else None
+
+    @property
+    def details(self) -> TargetDetails | None:
+        """Target inventory read at connect time, or None when disconnected."""
+        return self._details if self.connected else None
+
+    @property
+    def probe_info(self) -> ProbeInfo | None:
+        return self._probe if self.connected else None
+
+    @property
+    def target_info(self) -> TargetInfo | None:
+        return self._target if self.connected else None
 
     # ------------------------------------------------------------------
     # Discovery
@@ -212,49 +243,11 @@ class PyOCDDriver(ProbeDriver):
             options["reset_type"] = reset_type
 
         t0 = time.perf_counter()
-        try:
-            session = ConnectHelper.session_with_chosen_probe(
-                blocking=False,
-                return_first=True,
-                unique_id=probe.unique_id or None,
-                auto_open=True,
-                options=options,
-            )
-        except Exception as exc:
-            self._set_state(ConnectionState.ERROR)
-            msg = f"Connect failed: {exc}"
-            log.exception("connect failed")
-            self.emit_progress(
-                ProgressInfo(stage=ProgressStage.ERROR, percent=0, message=msg, is_error=True)
-            )
-            return self._fail(msg, exc)
-
+        session, failure = self._open_session_with_retry(ConnectHelper, probe, options)
         if session is None:
             self._set_state(ConnectionState.ERROR)
-            msg = "No matching probe found (device unplugged?)"
-            self.emit_progress(
-                ProgressInfo(stage=ProgressStage.ERROR, percent=0, message=msg, is_error=True)
-            )
-            return self._fail(msg)
-
-        try:
-            if not session.is_open:
-                session.open()
-        except Exception as exc:
-            try:
-                session.close()
-            except Exception:
-                pass
-            self._set_state(ConnectionState.ERROR)
-            if target_is_absent(exc):
-                msg = tr("probe.no_mcu")
-                log.warning("target did not answer: %s", exc)
-                self.emit_progress(
-                    ProgressInfo(stage=ProgressStage.ERROR, percent=0, message=msg, is_error=True)
-                )
-                return self._fail(msg, ProbeTargetAbsent(str(exc)))
-            msg = f"Session open failed: {exc}"
-            log.exception("session open failed")
+            assert failure is not None
+            msg, exc = failure
             self.emit_progress(
                 ProgressInfo(stage=ProgressStage.ERROR, percent=0, message=msg, is_error=True)
             )
@@ -287,6 +280,70 @@ class PyOCDDriver(ProbeDriver):
             detail=details.summary_line(),
             data=details,
         )
+
+    #: Connect attempts before giving up. USB probes sometimes need a moment
+    #: after another handle (a scan, a serial driver, a previous session) lets go.
+    CONNECT_ATTEMPTS = 3
+    CONNECT_RETRY_DELAY_S = 0.4
+
+    def _open_session_with_retry(
+        self, helper: Any, probe: ProbeInfo, options: dict[str, Any]
+    ) -> tuple[Any, tuple[str, BaseException | None] | None]:
+        """Open a pyOCD session, retrying transient USB failures.
+
+        Returns ``(session, None)`` on success or ``(None, (message, exc))``.
+        A missing chip or a missing target pack is final; everything else is
+        retried because a stale USB handle usually clears within a second.
+        """
+        failure: tuple[str, BaseException | None] = ("Connect failed", None)
+        for attempt in range(1, max(1, self.CONNECT_ATTEMPTS) + 1):
+            session = None
+            try:
+                session = helper.session_with_chosen_probe(
+                    blocking=False,
+                    return_first=True,
+                    unique_id=probe.unique_id or None,
+                    auto_open=True,
+                    options=options,
+                )
+                if session is None:
+                    failure = ("No matching probe found (device unplugged?)", None)
+                else:
+                    if not session.is_open:
+                        session.open()
+                    return session, None
+            except Exception as exc:
+                if session is not None:
+                    self._close_quietly(session)
+                if target_is_absent(exc):
+                    log.warning("target did not answer: %s", exc)
+                    return None, (tr("probe.no_mcu"), ProbeTargetAbsent(str(exc)))
+                failure = (f"Connect failed: {exc}", exc)
+                log.warning("connect attempt %d failed: %s", attempt, exc, exc_info=True)
+                if isinstance(classify_probe_error(exc), ProbePackMissing):
+                    break
+            if attempt < self.CONNECT_ATTEMPTS:
+                self._emit(f"Connect attempt {attempt} failed, retrying …")
+                self._release_usb_handles()
+                time.sleep(self.CONNECT_RETRY_DELAY_S * attempt)
+        self._release_usb_handles()
+        return None, failure
+
+    @staticmethod
+    def _close_quietly(session: Any) -> None:
+        try:
+            session.close()
+        except Exception:
+            log.debug("session close after failed connect", exc_info=True)
+
+    @staticmethod
+    def _release_usb_handles() -> None:
+        """Drop probe objects left behind by scans or failed attempts.
+
+        pyOCD keeps USB handles alive until the probe object is collected, and a
+        leaked handle makes the next connect fail until the app restarts.
+        """
+        gc.collect()
 
     def _attach_ext_flash(self, session: Any) -> None:
         self.ext_flash_info = None
@@ -345,6 +402,7 @@ class PyOCDDriver(ProbeDriver):
                 log.exception("session close error")
         self._details = None
         self._set_state(ConnectionState.DISCONNECTED)
+        self._release_usb_handles()
         self._emit("Disconnected")
 
     # ------------------------------------------------------------------
@@ -380,6 +438,7 @@ class PyOCDDriver(ProbeDriver):
         try:
             mm = target.get_memory_map()
             if mm is not None:
+                flash_spans: list[tuple[int, int]] = []
                 for region in mm.regions:
                     length = int(getattr(region, "length", 0) or 0)
                     # Skip empty and giant default Cortex-M placeholders (512 MiB)
@@ -392,6 +451,7 @@ class PyOCDDriver(ProbeDriver):
                         type(region).__name__ == "RamRegion"
                     )
                     if is_flash:
+                        flash_spans.append((int(region.start), length))
                         boot = bool(getattr(region, "is_boot_memory", False))
                         if details.flash_size == 0 or boot:
                             details.flash_base = int(region.start)
@@ -400,6 +460,10 @@ class PyOCDDriver(ProbeDriver):
                         if details.ram_size == 0 or length > details.ram_size:
                             details.ram_base = int(region.start)
                             details.ram_size = length
+                if details.flash_size:
+                    details.flash_base, details.flash_size = contiguous_span(
+                        flash_spans, details.flash_base, details.flash_size
+                    )
         except Exception:
             log.debug("memory map unavailable", exc_info=True)
 
@@ -569,14 +633,22 @@ class PyOCDDriver(ProbeDriver):
         )
         t0 = time.perf_counter()
         try:
-            target = session.target
-            flash = target.flash
-            flash.init()
-            try:
-                # Align to erase blocks (page/sector) via the flash builder API.
-                flash.erase_block(start, end)
-            finally:
-                flash.cleanup()
+            from pyocd.flash.eraser import FlashEraser
+
+            from etools.core.ext_flash import suspended
+
+            # FlashEraser picks the flash region from the memory map, so it also works on
+            # multi-bank chips; ``target.flash`` no longer exists in current pyOCD.
+            # FlashEraser only logs a warning for non-flash addresses and reports success,
+            # so walk the whole range and refuse gaps or non-flash regions up front.
+            cursor = start
+            while cursor < end:
+                region = session.target.memory_map.get_region_for_address(cursor)
+                if region is None or not region.is_flash:
+                    raise ValueError(f"0x{cursor:08X} is not in a flash region")
+                cursor = int(region.start) + int(region.length)
+            with suspended(session.target):
+                FlashEraser(session, FlashEraser.Mode.SECTOR).erase([(start, end)])
         except Exception as exc:
             log.exception("range erase failed")
             self.emit_progress(
@@ -879,6 +951,111 @@ class PyOCDDriver(ProbeDriver):
                 )
         return bytes(data)
 
+    def read_memory_words(self, address: int, count: int) -> list[int]:
+        """Read *count* 32-bit words with word-wide accesses (safe for peripheral registers)."""
+        session = self._require_session()
+        if address % 4:
+            raise ValueError("address must be 4-byte aligned")
+        if not 1 <= count <= 1024:
+            raise ValueError("count must be 1..1024")
+        target = session.target
+        self._invalidate_memory_cache(target)
+        return [int(target.read32(address + 4 * i)) & 0xFFFFFFFF for i in range(count)]
+
+    def image_segments(self, firmware_path: str) -> list[tuple[int, bytes]]:
+        """Load a firmware file as ``(address, data)`` segments (HEX / ELF / SREC / BIN)."""
+        return self._load_image_segments(Path(firmware_path))
+
+    def compare_segments(
+        self,
+        segments: list[tuple[int, bytes]],
+        *,
+        fresh: bool = False,
+        max_reports: int = 8,
+    ) -> dict[str, Any]:
+        """Compare the target's memory with *segments* without changing it.
+
+        Unlike :meth:`verify` this does not reset the core unless ``fresh`` is set, so it
+        can run while the firmware is running. Returns the mismatching ranges.
+        """
+        session = self._require_session()
+        if fresh:
+            self._prepare_fresh_flash_read(session)
+        else:
+            self._invalidate_memory_cache(session.target)
+        target = session.target
+        mismatches: list[dict[str, Any]] = []
+        total = sum(len(data) for _, data in segments)
+        compared = 0
+        differing = 0
+        for address, expected in segments:
+            actual = bytearray()
+            offset = 0
+            while offset < len(expected):
+                n = min(4096, len(expected) - offset)
+                actual.extend(target.read_memory_block8(address + offset, n))
+                offset += n
+                compared += n
+                self.emit_progress(
+                    ProgressInfo(
+                        stage=ProgressStage.VERIFY,
+                        percent=int(compared * 100 / total) if total else 100,
+                        message="Compare",
+                        bytes_done=compared,
+                        bytes_total=total,
+                    )
+                )
+            run_start = -1
+            for index in range(len(expected) + 1):
+                differs = index < len(expected) and actual[index] != expected[index]
+                if differs and run_start < 0:
+                    run_start = index
+                elif not differs and run_start >= 0:
+                    differing += index - run_start
+                    if len(mismatches) < max_reports:
+                        mismatches.append(
+                            {
+                                "address": f"0x{address + run_start:08X}",
+                                "length": index - run_start,
+                                "expected": expected[run_start : run_start + 16].hex(" ").upper(),
+                                "actual": bytes(actual[run_start : run_start + 16])
+                                .hex(" ")
+                                .upper(),
+                            }
+                        )
+                    run_start = -1
+        return {
+            "segments": len(segments),
+            "bytes_compared": compared,
+            "bytes_different": differing,
+            "match": differing == 0 and compared > 0,
+            "mismatches": mismatches,
+        }
+
+    def write_memory_bytes(self, address: int, data: bytes, *, width: int = 8) -> None:
+        """Write *data* to RAM or a peripheral with 8, 16 or 32 bit accesses.
+
+        Peripheral registers usually need word accesses, so pass ``width=32`` for them.
+        Callers must have checked the range; this method does no policy of its own.
+        """
+        session = self._require_session()
+        target = session.target
+        if width not in (8, 16, 32):
+            raise ValueError("width must be 8, 16 or 32")
+        step = width // 8
+        if address % step or len(data) % step:
+            raise ValueError(f"address and size must be multiples of {step} for width {width}")
+        if width == 8:
+            target.write_memory_block8(address, bytes(data))
+        else:
+            for offset in range(0, len(data), step):
+                value = int.from_bytes(data[offset : offset + step], "little")
+                if width == 16:
+                    target.write16(address + offset, value)
+                else:
+                    target.write32(address + offset, value)
+        self._invalidate_memory_cache(target)
+
     def fill_memory(self, address: int, size: int, value: int = 0xFF) -> OperationResult:
         """Fill a RAM region with a repeated byte (debugger write).
 
@@ -1144,6 +1321,50 @@ class PyOCDDriver(ProbeDriver):
             log.exception("reset failed")
             self._emit(f"Reset failed: {exc}", True)
             return self._fail(str(exc), exc)
+
+    _CORE_REGISTERS = (
+        *(f"r{i}" for i in range(13)),
+        "sp",
+        "lr",
+        "pc",
+        "xpsr",
+        "msp",
+        "psp",
+    )
+
+    def core_state(self, registers: bool = False) -> dict[str, Any]:
+        """Run state of the core, plus core registers when it is halted."""
+        session = self._require_session()
+        target = session.target
+        state = target.get_state()
+        info: dict[str, Any] = {"state": str(getattr(state, "name", state)).lower()}
+        if registers and info["state"] == "halted":
+            regs: dict[str, str] = {}
+            for name in self._CORE_REGISTERS:
+                try:
+                    regs[name] = f"0x{int(target.read_core_register(name)) & 0xFFFFFFFF:08X}"
+                except Exception:  # noqa: BLE001 — not every core has every register
+                    continue
+            info["registers"] = regs
+        return info
+
+    def halt(self) -> OperationResult:
+        """Stop the core."""
+        try:
+            self._require_session().target.halt()
+        except Exception as exc:
+            return self._fail(str(exc), exc)
+        self._emit("Halted")
+        return OperationResult(ok=True, message="Core halted")
+
+    def resume(self) -> OperationResult:
+        """Let a halted core run again."""
+        try:
+            self._require_session().target.resume()
+        except Exception as exc:
+            return self._fail(str(exc), exc)
+        self._emit("Resumed")
+        return OperationResult(ok=True, message="Core running")
 
     def _fail(self, message: str, exc: BaseException | None = None, **extra) -> OperationResult:
         """Attach a typed probe error without changing the user-visible message."""

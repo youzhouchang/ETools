@@ -27,9 +27,32 @@ class FlashService:
         # UI tasks and Lua scripts share this driver. Hold the lock for the
         # whole probe call so they cannot enter pyOCD at the same time.
         self._lock = PROBE_LOCK
+        self._last_probes: list[ProbeInfo] = []
+
+    #: Longest a scan waits for a running probe job before reusing the last list.
+    SCAN_LOCK_TIMEOUT_S = 1.0
 
     def scan_probes(self) -> list[ProbeInfo]:
-        return self.driver.discover()
+        """Enumerate probes without ever overlapping another probe call.
+
+        Enumeration opens USB handles. Doing that while a flash job, RTT poll,
+        or connect is mid-transfer can corrupt the transfer or leave the probe
+        unusable, so a scan waits for the lock and falls back to the previous
+        result when the probe stays busy.
+        """
+        if not self._lock.acquire(timeout=self.SCAN_LOCK_TIMEOUT_S):
+            log.debug("probe busy, reusing last scan result")
+            return list(self._last_probes)
+        try:
+            self._last_probes = self.driver.discover()
+            return list(self._last_probes)
+        finally:
+            self._lock.release()
+
+    @property
+    def last_probes(self) -> list[ProbeInfo]:
+        """Result of the most recent completed scan."""
+        return list(self._last_probes)
 
     def connect(self, probe: ProbeInfo, target: TargetInfo) -> OperationResult:
         with self._lock:
@@ -145,6 +168,24 @@ class FlashService:
                 raise RuntimeError("Driver does not support in-memory read")
             return reader(address, size, fresh=fresh)
 
+    def read_memory_words(self, address: int, count: int) -> list[int]:
+        with self._lock:
+            return self._driver_op("read_memory_words")(address, count)
+
+    def image_segments(self, path: str | Path) -> list[tuple[int, bytes]]:
+        with self._lock:
+            return self._driver_op("image_segments")(str(path))
+
+    def compare_segments(self, segments: list[tuple[int, bytes]], *, fresh: bool = False) -> dict:
+        """Read-only comparison of the chip with an image (see the driver)."""
+        with self._lock:
+            return self._driver_op("compare_segments")(segments, fresh=fresh)
+
+    def write_memory_bytes(self, address: int, data: bytes, *, width: int = 8) -> None:
+        """Write RAM / peripheral memory. The caller enforces the safety policy."""
+        with self._lock:
+            self._driver_op("write_memory_bytes")(address, data, width=width)
+
     def fill_memory(self, address: int, size: int, value: int = 0xFF) -> OperationResult:
         """Fill RAM with a repeated byte (Flash is rejected by the driver)."""
         with self._lock:
@@ -169,6 +210,18 @@ class FlashService:
     def reset_target(self, halt: bool = False) -> OperationResult:
         with self._lock:
             return self.driver.reset(halt=halt)
+
+    def core_state(self, registers: bool = False) -> dict:
+        with self._lock:
+            return self._driver_op("core_state")(registers)
+
+    def halt_target(self) -> OperationResult:
+        with self._lock:
+            return self._driver_op("halt")()
+
+    def resume_target(self) -> OperationResult:
+        with self._lock:
+            return self._driver_op("resume")()
 
     @property
     def connected(self) -> bool:

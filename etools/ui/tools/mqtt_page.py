@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QPushButton
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLineEdit, QPushButton
 
 from etools.core.frame_hub import frame_hub
 from etools.core.mqtt_link import MqttError, MqttLink
+from etools.core.secret_store import secret_key
 from etools.i18n import tr
+from etools.ui.password_memory import PasswordMemory
 from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
@@ -53,6 +55,14 @@ class MqttPage(ToolPage):
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setFixedHeight(28)
         self.lbl_pass = self.form_row(tr("mqtt.password"), self.password)
+        self.remember_pass = QCheckBox(tr("pass.remember"))
+        self.form_row("", self.remember_pass)
+        self.pass_memory = PasswordMemory(
+            self.remember_pass,
+            self.password,
+            lambda: secret_key("mqtt", self.user.text(), self.host.text(), self.port.text()),
+            watch=(self.host, self.user, self.port),
+        )
         self.sub_topic = QLineEdit("device/data")
         self.sub_topic.setFixedHeight(28)
         self.lbl_sub = self.form_row(tr("mqtt.sub"), self.sub_topic)
@@ -92,6 +102,8 @@ class MqttPage(ToolPage):
         self.pub_btn.clicked.connect(self._on_publish)
         self.payload.returnPressed.connect(self._on_publish)
         self._load_prefs()
+        self.traffic.remember(self.tool_id)
+        self.autosave_prefs()
         self.retranslate()
 
     @property
@@ -142,6 +154,8 @@ class MqttPage(ToolPage):
         self.user.setText(str(prefs.get("user") or ""))
         self.sub_topic.setText(str(prefs.get("sub") or "device/data"))
         self.pub_topic.setText(str(prefs.get("pub") or "device/cmd"))
+        self.remember_pass.setChecked(bool(prefs.get("remember_password")))
+        self.pass_memory.restore()
 
     def _persist(self) -> None:
         save_tool_prefs(
@@ -153,6 +167,7 @@ class MqttPage(ToolPage):
                 "user": self.user.text().strip(),
                 "sub": self.sub_topic.text().strip(),
                 "pub": self.pub_topic.text().strip(),
+                "remember_password": self.remember_pass.isChecked(),
             },
         )
 
@@ -187,6 +202,7 @@ class MqttPage(ToolPage):
         client_id = self.client_id.text().strip() or "etools"
         username = self.user.text().strip()
         password = self.password.text()
+        self.pass_memory.remember_now()
         self.conn_btn.setEnabled(False)
         self.traffic.append_status(tr("connection.connecting"))
 

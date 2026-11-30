@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from etools.core import script_store
 from etools.core.script_samples import ensure_samples
 from etools.i18n import tr
+from etools.ui.persist import load_value, store_value
 from etools.ui.script_service import script_service
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tools.base import ToolPage
@@ -158,7 +159,9 @@ class ScriptPage(ToolPage):
         ensure_samples()
         self.reload_files()
         if self.file_combo.count() > 1:
-            self.file_combo.setCurrentIndex(1)
+            # Reopen the script that was open last time; otherwise the first one.
+            last = self.file_combo.findData(load_value("script", "last_file", ""))
+            self.file_combo.setCurrentIndex(last if last > 0 else 1)
 
     # -- file management -----------------------------------------------
 
@@ -193,6 +196,7 @@ class ScriptPage(ToolPage):
             self.file_combo.blockSignals(False)
             self.editor.setPlainText(source)
             self.editor.document().setModified(False)
+            store_value("script", "last_file", name)
         except OSError as exc:
             self.file_combo.blockSignals(True)
             self.file_combo.setCurrentIndex(max(0, self.file_combo.findData(self._current_name)))

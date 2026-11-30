@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from etools.core.net_diag import check_tcp_port, check_udp_port
 from etools.i18n import tr
+from etools.ui.persist import bind_state
 
 
 class _Worker(QObject):
@@ -73,6 +74,7 @@ class NetDiagDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
         self.check_btn.clicked.connect(self._check)
+        bind_state("net_diag", port=self.port, kind=self.kind)
 
     def _check(self) -> None:
         host = self.host.text().strip()

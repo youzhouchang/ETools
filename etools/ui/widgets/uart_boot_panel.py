@@ -31,6 +31,7 @@ from etools.core.stm32_uart_boot import (
     open_serial,
 )
 from etools.i18n import tr
+from etools.ui.persist import bind_state, on_change
 from etools.ui.runtime import OpRunner
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
 from etools.ui.widgets.flash_tools_common import confirm, int_edit, parse_int, tool_button
@@ -68,6 +69,24 @@ class UartBootPanel(QWidget):
         self._build()
         self._progressed.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
         self._load_prefs()
+        bind_state(
+            "uboot",
+            erase_first=self.erase_check,
+            verify=self.verify_check,
+            run_after=self.run_check,
+            base=self.base_edit,
+        )
+        # Link settings were saved only when a job started; keep them on every change.
+        on_change(
+            self._save_prefs,
+            self.port_combo,
+            self.baud_combo,
+            self.boot_line,
+            self.reset_line,
+            self.boot_invert,
+            self.reset_invert,
+            self.fw_edit,
+        )
 
     def bind(self, host: Any) -> None:
         self._host = host
@@ -286,7 +305,8 @@ class UartBootPanel(QWidget):
         save_tool_prefs(
             PREFS_ID,
             {
-                "port": self.port_name(),
+                # The port list is rebuilt on refresh; an empty name must not erase the choice.
+                "port": self.port_name() or None,
                 "baud": int(self.baud_combo.currentData()),
                 "boot_line": str(self.boot_line.currentData()),
                 "reset_line": str(self.reset_line.currentData()),

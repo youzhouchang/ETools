@@ -342,8 +342,14 @@ class CanPage(LinkToolPage):
         self._hb_timer.timeout.connect(self._refresh_hb_table)
         self._hb_timer.start()
 
+        # Do not persist while the page is half built: that would overwrite the saved
+        # options with defaults before they were restored.
+        self._prefs_ready = False
         self._on_iface_changed()
         self._load_prefs()
+        self._prefs_ready = True
+        self.traffic.remember(self.tool_id)
+        self.autosave_prefs()
         self._repaint_btn()
         self.retranslate()
 
@@ -427,6 +433,36 @@ class CanPage(LinkToolPage):
         self._stop_record()
         self._stop_play()
         self._link.close()
+
+    # -- MCP helpers ---------------------------------------------------
+
+    @property
+    def dbc_database(self):
+        """The loaded DBC (or ``None``)."""
+        return self._dbc
+
+    def mcp_heartbeats(self) -> list[dict[str, Any]]:
+        """Last heartbeat / boot-up state of every CANopen node seen."""
+        import time
+
+        now = time.monotonic()
+        rows = []
+        for node, (state, stamp) in sorted(self._hb_nodes.items()):
+            rows.append(
+                {
+                    "node": node,
+                    "state": HB_STATES.get(state, f"0x{state:02X}"),
+                    "age_s": round(max(0.0, now - stamp), 1),
+                }
+            )
+        return rows
+
+    def mcp_status(self) -> dict[str, Any]:
+        info: dict[str, Any] = {"open": bool(self._opened), "status": self.link_status()[0]}
+        info["dbc_loaded"] = self._dbc is not None
+        info["dbc_path"] = self.dbc_path.text().strip()
+        info["eds_loaded"] = self._eds is not None
+        return info
 
     # -- Lua bridge helpers --------------------------------------------
 
@@ -852,7 +888,8 @@ class CanPage(LinkToolPage):
         data = self.iface.currentData()
         if isinstance(data, tuple) and len(data) == 2:
             self.channel.setText(str(data[1]))
-        self.persist_prefs()
+        if getattr(self, "_prefs_ready", True):
+            self.persist_prefs()
 
     def _repaint_btn(self) -> None:
         self.conn_btn.setObjectName("danger" if self._opened else "accent")

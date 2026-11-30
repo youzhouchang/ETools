@@ -1,6 +1,11 @@
 """UI strings for the common area."""
 
 ZH = {
+    "pass.remember": "记住密码",
+    "pass.remember_tip": (
+        "勾选后，本次连接的密码会保存在本机配置目录的 secrets.json（仅当前用户可读）。\n"
+        "它不会进入导出的配置或项目文件。取消勾选会立即删除已保存的密码。"
+    ),
     "menu.file": "文件(&F)",
     "menu.firmware": "固件(&W)",
     "menu.view": "视图(&V)",
@@ -131,6 +136,11 @@ ZH = {
     "log.probe_list": "探针列表更新：{n} 个",
     "log.probe_none": "未发现探针，请检查 USB 连接",
     "log.connecting": "连接 {probe} → {target} …",
+    "log.connect_busy": "探针正忙，请稍后重试",
+    "log.connect_serial_lines": (
+        "串口 {port} 已打开且 DTR/RTS 为高。若这两根线接到芯片的复位或 BOOT0，"
+        "芯片会被拉住而无法连接；请关闭串口或取消 DTR/RTS 后重试。"
+    ),
     "log.connected": "已连接 · {target}",
     "log.connect_failed": "连接失败",
     "log.disconnected": "已断开",
@@ -268,6 +278,12 @@ ZH = {
 }
 
 EN = {
+    "pass.remember": "Remember password",
+    "pass.remember_tip": (
+        "When ticked, this login's password is kept in secrets.json in the config folder "
+        "(readable by your user only).\n"
+        "It never goes into exported settings or project files. Unticking deletes it now."
+    ),
     "menu.file": "&File",
     "menu.firmware": "Firm&ware",
     "menu.view": "&View",
@@ -401,6 +417,12 @@ EN = {
     "log.probe_list": "Probe list updated: {n}",
     "log.probe_none": "No probe found — check USB connection",
     "log.connecting": "Connecting {probe} → {target} …",
+    "log.connect_busy": "Probe is busy — try again in a moment",
+    "log.connect_serial_lines": (
+        "Serial port {port} is open with DTR/RTS asserted. If those lines drive the "
+        "chip's reset or BOOT0 the chip is held and the probe cannot attach; close "
+        "the port or clear DTR/RTS and retry."
+    ),
     "log.connected": "Connected · {target}",
     "log.connect_failed": "Connection failed",
     "log.disconnected": "Disconnected",

@@ -5,14 +5,18 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLayout,
+    QLineEdit,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -143,6 +147,24 @@ class ToolPage(QWidget):
 
     def persist_prefs(self) -> None:
         """Persist this tool's UI preferences (shell / project capture)."""
+
+    def autosave_prefs(self) -> None:
+        """Call ``persist_prefs`` whenever one of this page's plain controls changes.
+
+        Pages used to save only when a connection opened, so a changed option was lost if
+        the user never connected. Password fields are skipped; the debounced writer keeps
+        this cheap.
+        """
+        for widget in self.findChildren(QWidget):
+            if isinstance(widget, QLineEdit):
+                if widget.echoMode() == QLineEdit.EchoMode.Normal:
+                    widget.editingFinished.connect(self.persist_prefs)
+            elif isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(lambda _i: self.persist_prefs())
+            elif isinstance(widget, QCheckBox):
+                widget.toggled.connect(lambda _c: self.persist_prefs())
+            elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+                widget.valueChanged.connect(lambda _v: self.persist_prefs())
 
     @property
     def left_width(self) -> int:

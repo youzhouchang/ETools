@@ -66,6 +66,19 @@ def build_pdu_write_registers(address: int, values: list[int]) -> bytes:
     return bytes(body)
 
 
+def build_pdu_write_coils(address: int, values: list[bool]) -> bytes:
+    if not 1 <= len(values) <= 1968:
+        raise ValueError("coil count must be 1..1968")
+    packed = bytearray((len(values) + 7) // 8)
+    for index, on in enumerate(values):
+        if on:
+            packed[index // 8] |= 1 << (index % 8)
+    return (
+        bytes([FC_WRITE_COILS]) + _u16(address) + _u16(len(values)) + bytes([len(packed)])
+        + bytes(packed)
+    )  # fmt: skip
+
+
 # ---------------------------------------------------------------------------
 # Checksums / framing
 # ---------------------------------------------------------------------------
@@ -268,3 +281,42 @@ def registers_from_response(resp: dict) -> list[int]:
     if len(data) % 2:
         raise ValueError("odd register payload")
     return [int.from_bytes(data[i : i + 2], "big") for i in range(0, len(data), 2)]
+
+
+def response_length(raw: bytes, mode: str = MODE_RTU) -> int | None:
+    """Total length of the response frame at the start of *raw*.
+
+    Returns ``None`` while *raw* is too short to tell. Used to collect a response that
+    arrives in several chunks.
+    """
+    key = (mode or MODE_RTU).lower()
+    if key == MODE_TCP:
+        if len(raw) < 6:
+            return None
+        return 6 + int.from_bytes(raw[4:6], "big")
+    if key == MODE_ASCII:
+        end = raw.find(b"\r\n")
+        return None if end < 0 else end + 2
+    if len(raw) < 2:
+        return None
+    function = raw[1]
+    if function & 0x80:
+        return 5
+    if function in _READ_FUNCS:
+        return None if len(raw) < 3 else 3 + raw[2] + 2
+    if function in (FC_WRITE_COIL, FC_WRITE_REGISTER, FC_WRITE_COILS, FC_WRITE_REGISTERS):
+        return 8
+    return None
+
+
+EXCEPTION_NAMES = {
+    1: "illegal function",
+    2: "illegal data address",
+    3: "illegal data value",
+    4: "server device failure",
+    5: "acknowledge",
+    6: "server device busy",
+    8: "memory parity error",
+    10: "gateway path unavailable",
+    11: "gateway target failed to respond",
+}

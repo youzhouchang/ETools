@@ -188,6 +188,7 @@ class DashboardPage(ToolPage):
         self._fill_attitude_modes()
         self._fill_attitude_shapes()
         self._load_prefs()
+        self.autosave_prefs()
         self._show(0)
         self.retranslate()
 

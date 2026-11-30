@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from etools.config import get_config, save_config
+from etools.config import get_config
 
 
 def load_tool_prefs(tool_id: str) -> dict[str, Any]:
@@ -29,4 +29,7 @@ def save_tool_prefs(tool_id: str, data: dict[str, Any]) -> None:
         current[key] = value
     tools[tool_id] = current
     cfg.extra["tools"] = tools
-    save_config()
+    # Coalesced: pages call this on every edit.
+    from etools.ui.persist import request_save
+
+    request_save()

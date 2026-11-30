@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtWidgets import QComboBox, QProgressBar, QPushButton
 
 from etools.i18n import tr
@@ -118,7 +120,9 @@ class SerialTransferMixin:
 
         QTimer.singleShot(0, apply)
 
-    def _run_transfer(self, label: str, work) -> None:
+    def _run_transfer(
+        self, label: str, work, on_result: Callable[[bool, str], None] | None = None
+    ) -> None:
         link = self._link
         link.begin_transfer()
         self._show_xfer_progress(True)
@@ -141,18 +145,23 @@ class SerialTransferMixin:
                     + (f"  {extra}" if extra else "")
                 )
                 payload = getattr(result, "data", None)
-                if payload:
+                if payload and on_result is None:
                     self._save_received_file(extra or "ymodem.bin", bytes(payload))
+                if on_result is not None:
+                    on_result(True, f"{result.bytes_sent} bytes in {result.packets} packets")
             else:
-                self.traffic.append_status(
-                    tr("serial.ymodem_err", err=getattr(result, "message", "failed"))
-                )
+                message = getattr(result, "message", "failed")
+                self.traffic.append_status(tr("serial.ymodem_err", err=message))
+                if on_result is not None:
+                    on_result(False, str(message))
 
         def on_err(msg: str) -> None:
             link.end_transfer()
             self._show_xfer_progress(False)
             self._set_send_enabled(True)
             self.traffic.append_status(tr("serial.ymodem_err", err=msg))
+            if on_result is not None:
+                on_result(False, msg)
 
         runner = getattr(self, "_runner", None)
         if runner is None:
@@ -166,6 +175,41 @@ class SerialTransferMixin:
             self._show_xfer_progress(False)
             self._set_send_enabled(True)
             self.traffic.append_status(tr("serial.ymodem_err", err=label))
+            if on_result is not None:
+                on_result(False, "another transfer or operation is running")
+
+    def mcp_send_file(
+        self,
+        name: str,
+        data: bytes,
+        protocol: str,
+        mode: str,
+        on_result: Callable[[bool, str], None],
+    ) -> str:
+        """Start a file transfer for an MCP call. Returns an error text, or ``""``."""
+        if not self._opened:
+            return "serial port is not open"
+        self.traffic.append_status(tr("serial.ymodem_start", name=name, size=len(data)))
+        link = self._link
+        progress = self._on_xfer_progress
+        cancelled = lambda: self._xfer_cancel  # noqa: E731
+
+        def work():
+            from etools.core.file_xfer import send_file
+
+            return send_file(
+                link.write,
+                link.transfer_read,
+                name,
+                data,
+                protocol=protocol,
+                mode=mode,
+                on_progress=progress,
+                cancel=cancelled,
+            )
+
+        self._run_transfer("start", work, on_result)
+        return ""
 
     def _save_received_file(self, name: str, data: bytes) -> None:
         from pathlib import Path

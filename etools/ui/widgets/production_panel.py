@@ -33,6 +33,7 @@ from etools.core.production import (
 )
 from etools.i18n import tr
 from etools.ui.icons import icon
+from etools.ui.persist import on_change
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
 from etools.ui.widgets.flash_tools_common import confirm, int_edit, parse_int, tool_button
 
@@ -52,9 +53,37 @@ class ProductionPanel(QWidget):
         self._cancel: threading.Event | None = None
         self._build()
         self._load_prefs()
+        # Keep the plan on every edit, not only after a run.
+        on_change(
+            self._save_live,
+            self.fw_edit,
+            self.base_edit,
+            self.erase_combo,
+            self.incremental_check,
+            self.verify_check,
+            self.protect_check,
+            self.run_check,
+            self.sn_box,
+            self.sn_addr,
+            self.sn_fmt,
+            self.sn_width,
+            self.sn_prefix,
+            self.sn_next,
+            self.sn_step,
+            self.uid_box,
+            self.uid_addr,
+            self.log_edit,
+        )
 
     def bind(self, host: Any) -> None:
         self._host = host
+
+    def _save_live(self) -> None:
+        try:
+            plan = self.plan()
+        except ValueError:
+            return  # half-typed number such as "0x"; the next edit saves it
+        self._save_prefs(plan)
 
     # -- layout -----------------------------------------------------------
 

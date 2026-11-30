@@ -21,6 +21,9 @@ from etools.core.pyocd_driver import PyOCDDriver
 from etools.i18n import set_language, tr
 from etools.logger import get_logger
 from etools.ui.icons import app_icon, refresh_icons, set_action_icon
+from etools.ui.mcp_service import McpService
+from etools.ui.persist import flush as flush_ui_state
+from etools.ui.persist import load_value, store_value
 from etools.ui.runtime import OpRunner, SignalRelay, TaskManager
 from etools.ui.shell import ToolShell
 from etools.ui.styles import apply_combo_style, build_stylesheet, get_theme
@@ -29,6 +32,7 @@ from etools.ui.tools import (
     DashboardPage,
     EthernetPage,
     MapPage,
+    McpPage,
     MqttPage,
     ProgramPage,
     ScriptPage,
@@ -146,6 +150,7 @@ class MainWindow(QMainWindow):
         self.can_page = CanPage()
         self.terminal_page = TerminalPage()
         self.script_page = ScriptPage()
+        self.mcp_page = McpPage()
         # SFTP lives inside the Terminal page (bottom group).
         self.sftp_panel = self.terminal_page.sftp_panel
 
@@ -197,6 +202,7 @@ class MainWindow(QMainWindow):
             "can": self.can_page,
             "terminal": self.terminal_page,
             "script": self.script_page,
+            "mcp": self.mcp_page,
         }
         providers = {
             "program": program_actions,
@@ -208,6 +214,7 @@ class MainWindow(QMainWindow):
             "can": lambda: self.can_page.toolbar_actions(),
             "terminal": terminal_actions,
             "script": lambda: self.script_page.toolbar_actions(),
+            "mcp": lambda: self.mcp_page.toolbar_actions(),
         }
         self.shell = ToolShell(pages, providers, parent=self)
         # Global Lua bridges: scripts can drive any connected tool surface.
@@ -221,6 +228,7 @@ class MainWindow(QMainWindow):
         self.script_page.bind_map(self.map_page)
         self.setCentralWidget(self.shell)
         self._restore_tool_widths()
+        self._restore_last_tool()
 
         self.conn_badge = QLabel(tr("status.disconnected"))
         self.conn_badge.setObjectName("statusWarn")
@@ -253,6 +261,8 @@ class MainWindow(QMainWindow):
         self.apply_theme(get_config().theme or "dark")
         self.program = ProgramController(self)
         self.program_page.bind_tools_host(self.program)
+        self.mcp_service = McpService(self)
+        self.mcp_page.bind_service(self.mcp_service)
 
     def _active_page(self):
         tool = self.shell.current_tool
@@ -489,6 +499,7 @@ class MainWindow(QMainWindow):
             self.can_page,
             self.terminal_page,
             self.script_page,
+            self.mcp_page,
         ):
             if hasattr(page, "retranslate"):
                 page.retranslate()
@@ -622,6 +633,7 @@ class MainWindow(QMainWindow):
             ("tool.can", tr("tool.can"), go_tool("can")),
             ("tool.terminal", tr("tool.terminal"), go_tool("terminal")),
             ("tool.script", tr("tool.script"), go_tool("script")),
+            ("tool.mcp", tr("tool.mcp"), go_tool("mcp")),
             ("act.open", tr("act.open"), self._toolbar_open_firmware),
             ("act.program", tr("act.program"), self._toolbar_program),
             ("act.erase", tr("act.erase"), self._toolbar_erase),
@@ -945,6 +957,7 @@ class MainWindow(QMainWindow):
         try:
             self._status_timer.stop()
             self._save_geometry()
+            flush_ui_state()
             # The shell owns every tool page, so each page's shutdown runs once.
             self.task_manager.shutdown()
             if hasattr(self, "shell"):
@@ -965,6 +978,13 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _restore_last_tool(self) -> None:
+        """Reopen the tool used last time and remember later switches."""
+        last = load_value("window", "tool", "")
+        if isinstance(last, str) and last:
+            self.shell.set_current_tool(last)
+        self.shell.tool_changed.connect(lambda key: store_value("window", "tool", key))
+
     def _restore_tool_widths(self) -> None:
         widths = (get_config().extra or {}).get("tool_left_widths") or {}
         if not isinstance(widths, dict):
@@ -979,6 +999,7 @@ class MainWindow(QMainWindow):
             "can": getattr(self, "can_page", None),
             "terminal": getattr(self, "terminal_page", None),
             "script": getattr(self, "script_page", None),
+            "mcp": getattr(self, "mcp_page", None),
         }
         for key, page in pages.items():
             w = widths.get(key)
@@ -1002,6 +1023,7 @@ class MainWindow(QMainWindow):
             ("can", getattr(self, "can_page", None)),
             ("terminal", getattr(self, "terminal_page", None)),
             ("script", getattr(self, "script_page", None)),
+            ("mcp", getattr(self, "mcp_page", None)),
         ):
             if page is not None and hasattr(page, "left_width"):
                 widths[key] = int(page.left_width)

@@ -7,7 +7,7 @@ monitor using the addresses returned here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,8 @@ class ElfVariable:
     kind: str = "integer"
     encoding: str = "unsigned"
     byte_size: int = 4
+    #: Full DWARF type tree (arrays, struct members); ``None`` without DWARF.
+    type_info: dict[str, Any] | None = field(default=None, compare=False, hash=False, repr=False)
 
     @property
     def display_address(self) -> str:
@@ -54,6 +56,11 @@ def _text(value: Any) -> str:
 
 def _expr_address(raw: Any, *, address_size: int, little_endian: bool) -> int | None:
     """Decode the common DW_OP_addr location expression."""
+    if isinstance(raw, (list, tuple)):  # pyelftools returns exprloc blocks as int lists
+        try:
+            raw = bytes(raw)
+        except (TypeError, ValueError):
+            return None
     if not isinstance(raw, (bytes, bytearray)) or not raw or raw[0] != 0x03:
         return None
     width = min(max(1, int(address_size or 4)), len(raw) - 1)
@@ -119,6 +126,7 @@ class _TypeResolver:
                 kind="struct",
                 encoding="aggregate",
                 size=size or 1,
+                members=self._members(die),
             )
         elif tag == "DW_TAG_enumeration_type":
             result.update(name=name or "enum", kind="integer", encoding="signed", size=size or 4)
@@ -126,13 +134,34 @@ class _TypeResolver:
             enc = _text(_attr(die, "DW_AT_encoding", "unsigned"))
             result.update(
                 name=name or "unsigned",
-                kind="float" if enc in {"DW_ATE_float", "4", "8"} else "integer",
+                kind="float" if enc in {"DW_ATE_float", "4"} else "integer",
                 encoding=enc,
                 size=size or 4,
             )
         else:
             result.update(name=name or tag.removeprefix("DW_TAG_") or "unsigned", size=size or 4)
         return result
+
+    def _members(self, die: Any) -> list[dict[str, Any]]:
+        """Direct members of a struct or union (capped, nested types resolved lazily)."""
+        members: list[dict[str, Any]] = []
+        for child in die.iter_children():
+            if getattr(child, "tag", "") != "DW_TAG_member":
+                continue
+            name = _text(_attr(child, "DW_AT_name", ""))
+            offset = _attr(child, "DW_AT_data_member_location", 0)
+            if not isinstance(offset, int):
+                offset = 0
+            members.append(
+                {
+                    "name": name or "?",
+                    "offset": int(offset),
+                    "type": self.resolve(self._type_die(child)),
+                }
+            )
+            if len(members) >= 128:
+                break
+        return members
 
     def _type_die(self, die: Any) -> Any | None:
         ref = _attr(die, "DW_AT_type", None)
@@ -186,8 +215,7 @@ def load_elf(path: str | Path) -> ElfImage:
 
         if dwarf is not None:
             for cu in dwarf.iter_CUs():
-                root = cu.get_top_DIE()
-                for die in root.iter_DIEs():
+                for die in cu.iter_DIEs():
                     if getattr(die, "tag", "") not in {"DW_TAG_variable", "DW_TAG_constant"}:
                         continue
                     name = _text(_attr(die, "DW_AT_name", "")).strip()
@@ -214,6 +242,7 @@ def load_elf(path: str | Path) -> ElfImage:
                         kind=str(typ.get("kind") or "integer"),
                         encoding=str(typ.get("encoding") or "unsigned"),
                         byte_size=max(1, int(typ.get("size", size) or size)),
+                        type_info=typ,
                     )
 
         variables = tuple(

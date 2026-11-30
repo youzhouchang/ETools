@@ -6,6 +6,7 @@ from etools.i18n_catalog import (
     ethernet,
     flashtools,
     link,
+    mcp,
     program,
     script,
     serial,
@@ -13,4 +14,16 @@ from etools.i18n_catalog import (
     terminal,
 )
 
-CATALOGS = (common, program, flashtools, serial, ethernet, can, terminal, script, link, studio)
+CATALOGS = (
+    common,
+    program,
+    flashtools,
+    serial,
+    ethernet,
+    can,
+    terminal,
+    script,
+    link,
+    studio,
+    mcp,
+)

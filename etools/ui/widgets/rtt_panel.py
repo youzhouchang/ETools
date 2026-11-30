@@ -358,5 +358,45 @@ class RttPanel(QWidget):
         self._reader.write_down(self.ch_spin.value(), (data + "\n").encode("utf-8"))
         self.send_edit.clear()
 
+    # -- MCP helpers ----------------------------------------------------
+
+    def mcp_status(self) -> dict:
+        reader = self._reader
+        return {
+            "running": bool(reader.running),
+            "up_channels": reader.n_up,
+            "down_channels": reader.n_down,
+            "control_block_address": f"0x{int(self.addr_spin.value()):08X}",
+            "search_size": int(self.size_spin.value()),
+            "status": self.status_label.text(),
+        }
+
+    def mcp_start(self, address: int | None = None, size: int | None = None) -> str:
+        """Start RTT as the Start button does. Returns an error text, or ``""``."""
+        if self._reader.running:
+            return ""
+        if not self.start_btn.isEnabled():
+            return "no probe session"
+        if address is not None:
+            self.addr_spin.setValue(int(address))
+        if size is not None:
+            self.size_spin.setValue(int(size))
+        self._toggle()
+        return "" if self._reader.running else self.status_label.text() or "RTT did not start"
+
+    def mcp_stop(self) -> bool:
+        was = bool(self._reader.running)
+        if was:
+            self._toggle()
+        return was
+
+    def mcp_write(self, channel: int, data: bytes) -> str:
+        if not self._reader.running:
+            return "RTT is not running"
+        if not 0 <= channel < self._reader.n_down:
+            return f"RTT has {self._reader.n_down} down channel(s); channel {channel} is invalid"
+        self._reader.write_down(channel, data)
+        return ""
+
     def shutdown(self) -> None:
         self._reader.stop()

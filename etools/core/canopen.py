@@ -202,6 +202,56 @@ def parse_sdo_response(data: bytes) -> SdoResult:
     return SdoResult(False, index=index, subindex=sub, error=f"unhandled SDO cmd 0x{cmd:02X}")
 
 
+def sdo_upload_segment_request(node_id: int, toggle: int) -> tuple[int, bytes]:
+    """Request the next segment of a segmented SDO upload (toggle alternates 0, 1, 0, …)."""
+    if not 1 <= int(node_id) <= 127:
+        raise ValueError("node_id must be 1..127")
+    cmd = 0x60 | (0x10 if int(toggle) & 1 else 0)
+    return SDO_CLIENT_BASE + (int(node_id) & 0x7F), bytes([cmd]) + bytes(7)
+
+
+@dataclass(frozen=True)
+class SdoSegment:
+    ok: bool
+    data: bytes = b""
+    last: bool = False
+    toggle: int = 0
+    error: str = ""
+
+
+def parse_sdo_segment(data: bytes) -> SdoSegment:
+    """Decode one upload segment response (server → client)."""
+    raw = bytes(data or b"")
+    if not raw:
+        return SdoSegment(False, error="empty SDO segment")
+    cmd = raw[0]
+    if cmd == SDO_ABORT:
+        code = int.from_bytes(raw[4:8], "little") if len(raw) >= 8 else 0
+        return SdoSegment(False, error=SDO_ABORT_CODES.get(code, f"abort 0x{code:08X}"))
+    if cmd >> 5 != 0:  # scs for upload segment response is 0
+        return SdoSegment(False, error=f"unexpected SDO command 0x{cmd:02X}")
+    unused = (cmd >> 1) & 0x07
+    payload = raw[1 : 8 - unused] if len(raw) >= 8 else raw[1:]
+    return SdoSegment(True, payload, bool(cmd & 1), (cmd >> 4) & 1)
+
+
+def parse_sdo_upload_initiate(data: bytes) -> tuple[bool, int, bytes]:
+    """For an upload initiate response: ``(segmented, size, expedited_data)``.
+
+    ``size`` is the announced total size for a segmented transfer (0 when not given).
+    """
+    raw = bytes(data or b"")
+    if len(raw) < 8:
+        return False, 0, b""
+    cmd = raw[0]
+    expedited = bool(cmd & 0x02)
+    sized = bool(cmd & 0x01)
+    if expedited:
+        n = 4 - ((cmd >> 2) & 0x03) if sized else 4
+        return False, n, raw[4 : 4 + n]
+    return True, int.from_bytes(raw[4:8], "little") if sized else 0, b""
+
+
 def encode_uint(value: int, size: int = 4) -> bytes:
     """Little-endian unsigned integer of *size* bytes (CANopen default)."""
     if size not in (1, 2, 4):

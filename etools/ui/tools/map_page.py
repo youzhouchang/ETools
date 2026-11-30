@@ -74,6 +74,7 @@ class MapPage(ToolPage):
         self._fill_sources()
         self._fill_basemaps()
         self._load_prefs()
+        self.autosave_prefs()
         self.retranslate()
 
     def retranslate(self) -> None:

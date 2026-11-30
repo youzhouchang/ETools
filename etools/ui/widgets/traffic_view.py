@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from etools.core.capture_buffer import KIND_RX, KIND_STATUS, KIND_TX, CaptureBuffer
 from etools.core.hextext import parse_hex_input as parse_hex_input  # noqa: F401
 from etools.i18n import tr
 
@@ -125,6 +126,9 @@ class TrafficView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         TrafficView._open.append(weakref.ref(self))
+        # Raw copy of everything shown, independent of view filters / pause /
+        # Clear, for MCP agents and other tools that read link traffic.
+        self.capture = CaptureBuffer()
         self._hex_mode = False
         self._records: deque[tuple[str, bytes, str, str]] = deque()
         self._ascii_carry = bytearray()
@@ -336,6 +340,24 @@ class TrafficView(QWidget):
         self.clear_btn.clicked.connect(self.clear)
         self.view.setLineWrapMode(self.view.LineWrapMode.NoWrap)
         self._refresh_stats()
+
+    def remember(self, scope: str) -> None:
+        """Restore and persist the view options under *scope* (one per owning page).
+
+        Filters, pause and the auto-log file are deliberately left out: they hide data or
+        open files, so they must start fresh.
+        """
+        from etools.ui.persist import bind_state
+
+        bind_state(
+            f"traffic.{scope}",
+            timestamps=self.ts_check,
+            timestamp_format=self.ts_combo,
+            autoscroll=self.scroll_check,
+            wrap=self.wrap_check,
+            merge_ms=self.merge_spin,
+            more=self.more_toggle,
+        )
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -574,6 +596,7 @@ class TrafficView(QWidget):
         return format_timestamp(self._ts_mode)
 
     def append_status(self, text: str) -> None:
+        self.capture.add(KIND_STATUS, note=text)
         line = f"{self._stamp()}{text}"
         self._notes.append(line)
         self._auto_log_line(line)
@@ -581,6 +604,7 @@ class TrafficView(QWidget):
 
     def append_rx(self, data: bytes, peer: str = "") -> None:
         if data:
+            self.capture.add(KIND_RX, data, peer)
             self._rx_bytes += len(data)
             self._rx_pkts += 1
             self._stats_dirty = True
@@ -593,6 +617,7 @@ class TrafficView(QWidget):
         else:
             raw = data
         if raw:
+            self.capture.add(KIND_TX, raw, peer)
             self._tx_bytes += len(raw)
             self._tx_pkts += 1
             self._stats_dirty = True

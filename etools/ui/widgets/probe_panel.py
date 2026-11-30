@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QPushButton, QSizePolicy, QSpinBox, QWidget
 
-from etools.config import get_config, save_config
+from etools.config import get_config
 from etools.core.models import (
     CONNECT_MODES,
     DEFAULT_FREQUENCY_KHZ,
@@ -18,6 +18,7 @@ from etools.core.targets import list_target_choices
 from etools.i18n import tr
 from etools.logger import get_logger
 from etools.ui.icons import set_button_icon
+from etools.ui.persist import request_save
 from etools.ui.ui_loader import embed_form
 
 log = get_logger("ui.probe")
@@ -87,6 +88,7 @@ class ProbePanel(QFrame):
             completer.setCompletionMode(completer.CompletionMode.PopupCompletion)
             completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.target_combo.setCurrentIndex(0)
+        self._restore_target(get_config().default_target)
         for value, label in CONNECT_MODES:
             self.mode_combo.addItem(label, value)
         for value, label in WIRE_PROTOCOLS:
@@ -180,6 +182,44 @@ class ProbePanel(QFrame):
 
     def _wire(self) -> None:
         self.connect_btn.clicked.connect(self._on_toggle)
+        # Remember the knobs as soon as they change, not only after a successful connect.
+        for combo in (
+            self.target_combo,
+            self.mode_combo,
+            self.protocol_combo,
+            self.reset_combo,
+            self.probe_combo,
+        ):
+            combo.currentIndexChanged.connect(lambda _i: self._remember_knobs())
+        self.target_combo.editTextChanged.connect(lambda _t: self._remember_knobs())
+        self.freq_spin.valueChanged.connect(lambda _v: self._remember_knobs())
+
+    def _restore_target(self, name: str) -> None:
+        name = (name or "").strip()
+        if not name:
+            return
+        idx = self.target_combo.findData(name)
+        if idx >= 0:
+            self.target_combo.setCurrentIndex(idx)
+        elif name != "cortex_m":
+            # A custom pyOCD target typed by hand last time.
+            self.target_combo.setEditText(name)
+
+    def _remember_knobs(self) -> None:
+        """Write the current probe settings to the config (debounced)."""
+        cfg = get_config()
+        target = self.build_target_info()
+        cfg.default_target = target.target_override
+        cfg.default_connect_mode = target.connect_mode
+        extra = dict(cfg.extra or {})
+        extra["wire_protocol"] = target.wire_protocol
+        extra["reset_type"] = target.reset_type
+        extra["frequency_khz"] = int(target.frequency_hz // 1000)
+        cfg.extra = extra
+        data = self.probe_combo.currentData()
+        if isinstance(data, ProbeInfo) and data.unique_id:
+            cfg.last_probe_uid = data.unique_id
+        request_save()
 
     def reload_targets(self) -> None:
         """Refresh target combo after device catalog changes."""
@@ -204,6 +244,8 @@ class ProbePanel(QFrame):
         prev_uid = ""
         if self.probe_combo.currentData() is not None:
             prev_uid = getattr(self.probe_combo.currentData(), "unique_id", "") or ""
+        # First scan after launch: fall back to the probe used last time.
+        prev_uid = prev_uid or get_config().last_probe_uid
 
         self._probes = list(probes)
         if not probes:
@@ -303,13 +345,8 @@ class ProbePanel(QFrame):
         st.unpolish(w)
         st.polish(w)
 
-    def _on_toggle(self) -> None:
-        if self._connected:
-            self.disconnect_requested.emit()
-            return
-        probe = self.probe_combo.currentData()
-        if not isinstance(probe, ProbeInfo):
-            return
+    def build_target_info(self) -> TargetInfo:
+        """The target the panel's controls currently describe."""
         text = self.target_combo.currentText().strip()
         data = self.target_combo.currentData()
         # Prefer exact item data; fall back to matching typed text against labels.
@@ -328,7 +365,7 @@ class ProbePanel(QFrame):
         frequency_khz = int(self.freq_spin.value())
         if frequency_khz <= 0:
             frequency_khz = DEFAULT_FREQUENCY_KHZ
-        target = TargetInfo(
+        return TargetInfo(
             target_override=target_name,
             connect_mode=self.mode_combo.currentData() or "halt",
             description=self.target_combo.currentText(),
@@ -336,6 +373,42 @@ class ProbePanel(QFrame):
             frequency_hz=frequency_khz * 1000,
             reset_type=str(reset_type),
         )
+
+    def apply_target_info(self, target: TargetInfo) -> None:
+        """Show *target* in the controls (used when something else drives a connect)."""
+        idx = self.target_combo.findData(target.target_override)
+        if idx >= 0:
+            self.target_combo.setCurrentIndex(idx)
+        else:
+            self.target_combo.setEditText(target.target_override)
+        for combo, value in (
+            (self.mode_combo, target.connect_mode),
+            (self.protocol_combo, target.wire_protocol),
+            (self.reset_combo, target.reset_type),
+        ):
+            i = combo.findData(value)
+            if i >= 0:
+                combo.setCurrentIndex(i)
+        if target.frequency_hz > 0:
+            self.freq_spin.setValue(int(target.frequency_hz // 1000))
+
+    def select_probe(self, unique_id: str) -> None:
+        """Select the probe with *unique_id* when it is in the list."""
+        for i in range(self.probe_combo.count()):
+            data = self.probe_combo.itemData(i)
+            if isinstance(data, ProbeInfo) and data.unique_id == unique_id:
+                self.probe_combo.setCurrentIndex(i)
+                return
+
+    def _on_toggle(self) -> None:
+        if self._connected:
+            self.disconnect_requested.emit()
+            return
+        probe = self.probe_combo.currentData()
+        if not isinstance(probe, ProbeInfo):
+            return
+        target = self.build_target_info()
+        frequency_khz = int(target.frequency_hz // 1000)
 
         # Persist last-used probe knobs
         cfg = get_config()
@@ -345,6 +418,6 @@ class ProbePanel(QFrame):
         extra["reset_type"] = target.reset_type
         extra["frequency_khz"] = frequency_khz
         cfg.extra = extra
-        save_config()
+        request_save()
 
         self.connect_requested.emit(probe, target)

@@ -20,6 +20,34 @@ PORT_ERROR = "error"
 PORT_UNKNOWN = "unknown"
 
 
+#: USB vendor ids whose virtual COM ports share a device with a debug probe.
+#: Opening such a port toggles DTR/RTS and competes for the same USB device,
+#: so availability probing must leave them alone.
+_PROBE_VIDS = {
+    0x0483: ("stlink", "st-link", "stm32 stlink"),  # ST-Link (VID is shared with other ST parts)
+    0x0D28: (),  # Arm DAPLink / CMSIS-DAP
+    0x1366: (),  # SEGGER J-Link
+    0x2E8A: ("picoprobe", "debug probe"),  # Raspberry Pi Pico debug probe
+    0x1FC9: ("lpc-link", "cmsis-dap"),
+    0x03EB: ("edbg", "cmsis-dap"),
+}
+_PROBE_WORDS = ("st-link", "stlink", "j-link", "jlink", "daplink", "cmsis-dap", "cmsis dap")
+
+
+def is_debug_probe_port(vid: int | None = None, description: str = "", hwid: str = "") -> bool:
+    """True when a serial port is the virtual COM port of a debug probe."""
+    blob = f"{description} {hwid}".lower()
+    if any(word in blob for word in _PROBE_WORDS):
+        return True
+    if vid is None:
+        return False
+    words = _PROBE_VIDS.get(int(vid))
+    if words is None:
+        return False
+    # Vendors with many non-probe products only count when the name says so.
+    return not words or any(word in blob for word in words)
+
+
 @dataclass(frozen=True)
 class PortEntry:
     """A serial port candidate with optional availability status."""
@@ -28,6 +56,8 @@ class PortEntry:
     description: str = ""
     status: str = PORT_UNKNOWN
     detail: str = ""
+    #: The port belongs to a debug probe (ST-Link VCP, DAPLink, J-Link CDC).
+    debug_probe: bool = False
 
     @property
     def label(self) -> str:
@@ -112,9 +142,13 @@ def list_serial_ports(*, probe: bool = False) -> list[PortEntry]:
             desc = p.description or p.hwid or ""
             desc = _friendly_description(device, desc, getattr(p, "hwid", "") or "")
             status, detail = PORT_UNKNOWN, ""
-            if probe:
+            on_probe = is_debug_probe_port(
+                getattr(p, "vid", None), str(p.description or ""), str(getattr(p, "hwid", "") or "")
+            )
+            # Never open a debug probe's own COM port just to classify it.
+            if probe and not on_probe:
                 status, detail = probe_port(device)
-            found[device] = PortEntry(device, desc, status, detail)
+            found[device] = PortEntry(device, desc, status, detail, on_probe)
     except ImportError:
         pass
 
@@ -139,8 +173,9 @@ def list_serial_ports(*, probe: bool = False) -> list[PortEntry]:
 def probe_port(device: str) -> tuple[str, str]:
     """Classify *device* with a brief exclusive open. Returns ``(status, detail)``.
 
-    DTR/RTS are forced low before close to limit reset side-effects on
-    Arduino-like boards. Callers should not probe on a tight poll loop.
+    DTR/RTS are forced low *before* the port is opened so the probe does not
+    pulse a reset or boot line wired to them. Callers should not probe on a
+    tight poll loop.
     """
     try:
         import serial
@@ -160,12 +195,12 @@ def probe_port(device: str) -> tuple[str, str]:
             ser.exclusive = True
         except Exception:  # noqa: BLE001 — not supported on all backends
             pass
-        ser.open()
         try:
             ser.dtr = False
             ser.rts = False
         except Exception:  # noqa: BLE001
             pass
+        ser.open()
         return PORT_OK, ""
     except Exception as exc:  # noqa: BLE001
         msg = str(exc)
@@ -254,7 +289,15 @@ class SerialLink:
         parity: str = "N",
         stopbits: float = 1,
         flow_control: str = "none",
+        dtr: bool | None = None,
+        rts: bool | None = None,
     ) -> None:
+        """Open *port*. ``dtr`` / ``rts`` are applied before the port opens.
+
+        pySerial asserts both lines the moment a port opens. On boards where
+        they drive NRST / BOOT0 that holds the target in reset until the port
+        closes, so a requested level is set up front instead of after open.
+        """
         try:
             import serial
         except ImportError as exc:
@@ -274,18 +317,28 @@ class SerialLink:
             "parity": parity.upper(),
             "stopbits": float(stopbits),
             "flow_control": flow,
+            "dtr": dtr,
+            "rts": rts,
         }
-        self._ser = serial.Serial(
-            port=port,
-            baudrate=int(baudrate),
-            bytesize=int(bytesize),
-            parity=parity_map.get(parity.upper(), serial.PARITY_NONE),
-            stopbits=float(stopbits),
-            xonxoff=flow == "software",
-            rtscts=flow == "hardware",
-            dsrdtr=False,
-            timeout=0.05,
-        )
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = int(baudrate)
+        ser.bytesize = int(bytesize)
+        ser.parity = parity_map.get(parity.upper(), serial.PARITY_NONE)
+        ser.stopbits = float(stopbits)
+        ser.xonxoff = flow == "software"
+        ser.rtscts = flow == "hardware"
+        ser.dsrdtr = False
+        ser.timeout = 0.05
+        for name, level in (("dtr", dtr), ("rts", rts)):
+            if level is None:
+                continue
+            try:
+                setattr(ser, name, bool(level))
+            except (OSError, ValueError):
+                pass
+        ser.open()
+        self._ser = ser
         self._port = port
         self._settings = settings
         self._epoch += 1
@@ -317,6 +370,8 @@ class SerialLink:
             flow_control=str(
                 flow_control if flow_control is not None else current.get("flow_control", "none")
             ),
+            dtr=current.get("dtr"),
+            rts=current.get("rts"),
         )
 
     def write(self, data: bytes) -> None:
@@ -346,7 +401,13 @@ class SerialLink:
         except (OSError, ValueError) as exc:  # SerialException is an OSError
             log.info("serial %s not supported on %s: %s", name.upper(), self._port, exc)
             return False
+        self._settings[name] = bool(on)
         return True
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """Line settings of the open port (empty before the first open)."""
+        return dict(self._settings)
 
     def close(self) -> None:
         self._stop.set()

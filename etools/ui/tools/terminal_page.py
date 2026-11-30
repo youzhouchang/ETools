@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -16,11 +17,13 @@ from PySide6.QtWidgets import (
 )
 
 from etools.core.net_addr import suggest_remote_ipv4
+from etools.core.secret_store import secret_key
 from etools.core.ssh_link import (
     SshLink,
     inspect_host_key,
 )
 from etools.i18n import tr
+from etools.ui.password_memory import PasswordMemory
 from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
@@ -103,6 +106,14 @@ class TerminalPage(ToolPage):
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setFixedHeight(28)
         self.lbl_pass = self.form_row(tr("term.password"), self.password)
+        self.remember_pass = QCheckBox(tr("pass.remember"))
+        self.form_row("", self.remember_pass)
+        self.pass_memory = PasswordMemory(
+            self.remember_pass,
+            self.password,
+            lambda: secret_key("ssh", self.user.text(), self.host.text(), self.port.text()),
+            watch=(self.host, self.user, self.port),
+        )
 
         # Private key: browse button sits inside the line edit (visible label).
         self.key_edit = QLineEdit()
@@ -190,6 +201,7 @@ class TerminalPage(ToolPage):
         self.session_del_btn.clicked.connect(self._delete_session)
         self.retranslate()
         self._load_prefs()
+        self.autosave_prefs()
         self._reload_sessions()
         self.host.editingFinished.connect(self.persist_prefs)
         self.user.editingFinished.connect(self.persist_prefs)
@@ -336,6 +348,15 @@ class TerminalPage(ToolPage):
             self._log(tr("term.err", err=str(exc)))
             return False
 
+    def mcp_status(self) -> dict:
+        info: dict = {"open": bool(self._opened), "status": self.link_status()[0]}
+        info["shell_open"] = bool(self._ssh.shell_open) if self._opened else False
+        return info
+
+    def mcp_note(self, line: str) -> None:
+        """Show a line in the terminal view (GUI thread), e.g. a command an agent ran."""
+        self._log(line)
+
     def _log(self, line: str) -> None:
         self.term.append_text(line + "\n")
 
@@ -442,6 +463,9 @@ class TerminalPage(ToolPage):
                 self.user.setText(str(item.get("user", "")))
                 self.port.setText(str(item.get("port", "22")))
                 self.key_edit.setText(str(item.get("keyfile", "") or ""))
+                # The typed password belonged to the previous login.
+                self.password.clear()
+                self.pass_memory.refill()
                 self.persist_prefs()
                 break
 
@@ -468,6 +492,7 @@ class TerminalPage(ToolPage):
                 "user": self.user.text().strip(),
                 "port": self.port.text().strip() or "22",
                 "keyfile": self.key_edit.text().strip(),
+                "remember_password": self.remember_pass.isChecked(),
             },
         )
         sessions = sessions[:_SESSIONS_MAX]
@@ -510,7 +535,9 @@ class TerminalPage(ToolPage):
             self.port.setText(str(prefs["port"]))
         if prefs.get("keyfile"):
             self.key_edit.setText(str(prefs["keyfile"]))
-        # password intentionally not persisted
+        self.remember_pass.setChecked(bool(prefs.get("remember_password")))
+        # The password itself comes from the secret store, only when the box is ticked.
+        self.pass_memory.restore()
 
     def persist_prefs(self) -> None:
         save_tool_prefs(
@@ -520,6 +547,7 @@ class TerminalPage(ToolPage):
                 "user": self.user.text().strip(),
                 "port": self.port.text().strip(),
                 "keyfile": self.key_edit.text().strip(),
+                "remember_password": self.remember_pass.isChecked(),
             },
         )
 
@@ -553,6 +581,7 @@ class TerminalPage(ToolPage):
         host = self.host.text().strip()
         user = self.user.text().strip()
         password = self.password.text() or None
+        self.pass_memory.remember_now()
         keyfile = self.key_edit.text().strip() or None
         try:
             port = int(self.port.text().strip() or "22")

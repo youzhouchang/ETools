@@ -63,6 +63,7 @@ _SEMANTIC_ROLE: dict[str, str] = {
     "tool-can": "success",
     "tool-terminal": "warning",
     "tool-script": "accent",
+    "tool-mcp": "success",
 }
 
 _cache: dict[tuple[str, str, int], QPixmap] = {}

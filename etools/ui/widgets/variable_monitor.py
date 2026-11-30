@@ -35,6 +35,7 @@ from etools.core.trace_stream import (
 )
 from etools.i18n import tr
 from etools.logger import get_logger
+from etools.ui.persist import bind_state
 
 log = get_logger("ui.variable_monitor")
 MAX_HISTORY = 24000
@@ -58,8 +59,9 @@ def _decode_value(raw: bytes, variable: ElfVariable) -> float | int | None:
             return None
     if variable.kind in {"array", "struct"}:
         return None
-    signed = variable.encoding in {"DW_ATE_signed", "signed", "5", "6"} or (
-        "signed" in variable.encoding
+    encoding = variable.encoding
+    signed = encoding in {"DW_ATE_signed", "DW_ATE_signed_char", "5", "6"} or (
+        "signed" in encoding and "unsigned" not in encoding
     )
     return int.from_bytes(data, "little", signed=signed)
 
@@ -430,6 +432,7 @@ class VariableMonitorPanel(QWidget):
         self._sample_timer.start()
         self._build_ui()
         self._wire()
+        bind_state("monitor", mode=self.mode_combo, interval_ms=self.interval_spin)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)

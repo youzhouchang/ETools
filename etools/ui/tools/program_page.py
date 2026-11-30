@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from etools.i18n import tr
 from etools.ui.icons import set_tab_icon
+from etools.ui.persist import bind_state
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tools.base import ToolPage
 from etools.ui.widgets.device_manager import DeviceManagerPanel
@@ -166,6 +167,7 @@ class ProgramPage(ToolPage):
         right_split.setSizes([400, 280])
 
         self.main_layout.addWidget(right_split, 1)
+        bind_state("program", main_tab=self.main_tabs, right_split=right_split)
         # Hex and device tables report a minimum wider than the window, which
         # freezes the splitter. Cap the pane so the handle can move.
         pane = _ShrinkPane()

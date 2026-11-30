@@ -18,10 +18,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from etools.config import get_config, save_config
+from etools.config import get_config
 from etools.core.models import FIRMWARE_EXTENSIONS
 from etools.i18n import tr
 from etools.ui.icons import set_button_icon
+from etools.ui.persist import request_save
 from etools.ui.ui_loader import embed_form
 
 
@@ -122,15 +123,20 @@ class FlashPanel(QFrame):
         self.verify_check.setChecked(cfg.verify_after_program)
         self.incremental_check.setChecked(bool((cfg.extra or {}).get("incremental_program")))
         self.incremental_check.toggled.connect(self._save_incremental)
+        self.verify_check.toggled.connect(self._save_verify)
         self._update_fw_info()
         self.retranslate()
+
+    def _save_verify(self, checked: bool) -> None:
+        get_config().verify_after_program = bool(checked)
+        request_save()
 
     def _save_incremental(self, checked: bool) -> None:
         cfg = get_config()
         extra = dict(cfg.extra or {})
         extra["incremental_program"] = bool(checked)
         cfg.extra = extra
-        save_config()
+        request_save()
 
     @property
     def incremental(self) -> bool:
@@ -180,7 +186,7 @@ class FlashPanel(QFrame):
         history = [path] + [p for p in history if p != path]
         extra["firmware_history"] = history[:10]
         cfg.extra = extra
-        save_config()
+        request_save()
 
     def show_firmware_history(self, at_button=None) -> None:
         """Popup of recent firmware paths for one-click restore."""
@@ -242,7 +248,7 @@ class FlashPanel(QFrame):
         verify = self.verify_check.isChecked()
         cfg = get_config()
         cfg.verify_after_program = verify
-        save_config()
+        request_save()
         if path:
             self.remember_firmware(path)
         # An open firmware tab can supply the file when this field is empty.

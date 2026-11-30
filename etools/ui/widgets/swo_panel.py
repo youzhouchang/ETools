@@ -368,6 +368,43 @@ class SwvPanel(QWidget):
         if isinstance(w, QPlainTextEdit):
             w.clear()
 
+    # -- MCP helpers ----------------------------------------------------
+
+    def mcp_status(self) -> dict:
+        return {
+            "running": bool(self._reader.running),
+            "system_clock_hz": int(self.sys_spin.value()),
+            "swo_clock_hz": int(self.swo_spin.value()),
+            "itm_port": int(self.port_spin.value()),
+            "status": self.status_label.text(),
+        }
+
+    def mcp_start(
+        self,
+        system_clock_hz: int | None = None,
+        swo_clock_hz: int | None = None,
+        port: int | None = None,
+    ) -> str:
+        """Start SWV as the Start button does. Returns an error text, or ``""``."""
+        if self._reader.running:
+            self._stop()
+        if not self.start_btn.isEnabled():
+            return "no probe session"
+        if system_clock_hz is not None:
+            self.sys_spin.setValue(int(system_clock_hz))
+        if swo_clock_hz is not None:
+            self.swo_spin.setValue(int(swo_clock_hz))
+        if port is not None:
+            self.port_spin.setValue(int(port))
+        self._toggle()
+        return "" if self._reader.running else self.status_label.text() or "SWV did not start"
+
+    def mcp_stop(self) -> bool:
+        was = bool(self._reader.running)
+        if was:
+            self._stop()
+        return was
+
     def shutdown(self) -> None:
         self._stop()
 

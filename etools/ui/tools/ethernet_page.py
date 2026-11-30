@@ -212,6 +212,8 @@ class EthernetPage(LinkToolPage):
         self.proto.currentIndexChanged.connect(self._on_proto_changed)
         self.retranslate()
         self._load_prefs()
+        self.traffic.remember(self.tool_id)
+        self.autosave_prefs()
         self._on_proto_changed()
         self.proto.currentIndexChanged.connect(lambda _i: self.persist_prefs())
         self.port.editingFinished.connect(self.persist_prefs)
@@ -759,3 +761,62 @@ class EthernetPage(LinkToolPage):
         self._runner.shutdown()
         self.traffic.shutdown()
         self._link.close()
+
+    # -- MCP / agent control (call on the GUI thread) ------------------
+
+    def mcp_status(self) -> dict:
+        """State snapshot for agents. Reads widgets, so GUI thread only."""
+        rx, tx, rxp, txp = self.traffic.stats()
+        peers: list[str] = []
+        if self._opened:
+            try:
+                peers = [str(p) for p in self._link.peers()]
+            except Exception:  # noqa: BLE001
+                peers = []
+        return {
+            "open": bool(self._opened),
+            "connecting": bool(self._runner.busy),
+            "mode": self._mode_key(),
+            "host": self.host.text().strip(),
+            "port": self.port.text().strip(),
+            "local_port": self.local_port.text().strip(),
+            "peers": peers,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+            "rx_chunks": rxp,
+            "tx_chunks": txp,
+        }
+
+    def mcp_open(self, mode: str, host: str, port: int, local_port: int = 0) -> str:
+        """Fill the widgets and start the connection. Returns an error or ``""``."""
+        if self._opened:
+            return "network link is already open; close it first"
+        if self._runner.busy:
+            return "network link is still connecting"
+        index = {"client": _PROTO_CLIENT, "server": _PROTO_SERVER, "udp": _PROTO_UDP}[mode]
+        self.proto.setCurrentIndex(index)
+        self.host.setText(host)
+        self.port.setText(str(int(port)))
+        if index == _PROTO_UDP:
+            self.local_port.setText(str(int(local_port or port)))
+        self._on_toggle()
+        return ""
+
+    def mcp_close(self) -> bool:
+        """Close the link (or cancel a pending connect). False if nothing was open."""
+        if not self._opened and not self._runner.busy:
+            return False
+        self._on_toggle()
+        return True
+
+    def mcp_send(self, data: bytes, peer: str | None = None) -> str:
+        """Send raw bytes. Returns an error message or ``""``."""
+        if not self._opened:
+            return "network link is not open"
+        try:
+            self._link.send(data, peer=peer or self._selected_peer())
+        except Exception as exc:  # noqa: BLE001
+            self.traffic.append_status(tr("net.err", err=str(exc)))
+            return str(exc)
+        self.traffic.append_tx(data, peer=peer or "")
+        return ""

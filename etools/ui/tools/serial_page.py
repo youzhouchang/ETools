@@ -28,6 +28,7 @@ from etools.core.serial_link import (
 )
 from etools.core.trigger_reply import TriggerEngine
 from etools.i18n import tr
+from etools.ui.persist import bind_state
 from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
@@ -365,6 +366,17 @@ class SerialPage(
         self.retranslate()
         self._refresh_ports()
         self._load_prefs()
+        self.traffic.remember(self.tool_id)
+        bind_state(
+            "serial.extra",
+            local_echo=self.local_echo,
+            xfer_proto=self.xfer_proto,
+            xmode=self.xmode_combo,
+            plot_parse=self.studio.parse_mode,
+            plot_view=self.studio.view_mode,
+            plot_names=self.studio.names,
+            plot_hex=self.studio.hex_template,
+        )
         for combo in (
             self.baud,
             self.data,
@@ -881,9 +893,7 @@ class SerialPage(
 
         def work():
             # Bluetooth / USB-CDC drivers can block for seconds inside open().
-            link.open(**params)
-            link.set_dtr(dtr)
-            link.set_rts(rts)
+            link.open(**params, dtr=dtr, rts=rts)
 
         def ok(_result) -> None:
             self.open_btn.setEnabled(True)
@@ -1198,3 +1208,79 @@ class SerialPage(
         self._scan_runner.shutdown()
         self.persist_prefs()
         self._link.close()
+
+    # -- MCP / agent control (call on the GUI thread) ------------------
+
+    def mcp_status(self) -> dict:
+        """State snapshot for agents. Reads widgets, so GUI thread only."""
+        rx, tx, rxp, txp = self.traffic.stats()
+        info = {
+            "open": bool(self._opened),
+            "opening": bool(self._open_runner.busy),
+            "port": self._selected_port(),
+            "baudrate": self.baud.currentText(),
+            "databits": self.data.currentText(),
+            "parity": self.parity.currentText(),
+            "stopbits": self.stop.currentText(),
+            "flow_control": str(self.flow.currentData() or "none"),
+            "dtr": self.dtr.isChecked(),
+            "rts": self.rts.isChecked(),
+            "auto_reconnect": self.auto_reconnect.isChecked(),
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+            "rx_chunks": rxp,
+            "tx_chunks": txp,
+        }
+        return info
+
+    def mcp_open(
+        self,
+        port: str,
+        baudrate: int = 115200,
+        databits: int = 8,
+        parity: str = "N",
+        stopbits: float = 1,
+        flow_control: str = "none",
+        dtr: bool | None = None,
+        rts: bool | None = None,
+    ) -> str:
+        """Fill the parameter widgets and start opening. Returns an error or ``""``."""
+        if self._opened:
+            return "serial port is already open; close it first"
+        if self._open_runner.busy:
+            return "serial port is still opening"
+        idx = self.port_combo.findData(port)
+        if idx < 0:
+            self.port_combo.addItem(port, port)
+            idx = self.port_combo.findData(port)
+        self.port_combo.setCurrentIndex(idx)
+        self.baud.setCurrentText(str(int(baudrate)))
+        self.data.setCurrentText(str(int(databits)))
+        self.parity.setCurrentText(str(parity).upper())
+        stop_text = "2" if float(stopbits) >= 2 else "1"
+        self.stop.setCurrentText(stop_text)
+        flow_idx = self.flow.findData(str(flow_control))
+        if flow_idx >= 0:
+            self.flow.setCurrentIndex(flow_idx)
+        if dtr is not None:
+            self.dtr.setChecked(bool(dtr))
+        if rts is not None:
+            self.rts.setChecked(bool(rts))
+        self._user_closed = False
+        self._cancel_reconnect()
+        if not self._open_selected_port():
+            return "could not start opening the port"
+        return ""
+
+    def mcp_close(self) -> bool:
+        """Close the port as if the user pressed the button. False if already closed."""
+        if not self._opened:
+            return False
+        self._on_toggle()
+        return True
+
+    def mcp_set_lines(self, dtr: bool | None, rts: bool | None) -> None:
+        if dtr is not None:
+            self.dtr.setChecked(bool(dtr))
+        if rts is not None:
+            self.rts.setChecked(bool(rts))

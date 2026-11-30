@@ -33,6 +33,7 @@ from etools.core.diagnosis import (
 from etools.core.probe_io import PROBE_LOCK
 from etools.i18n import tr
 from etools.ui.icons import set_button_icon
+from etools.ui.persist import bind_state
 
 _FAULT_GROUPS = ("MMFSR", "BFSR", "UFSR", "HFSR")
 _ELF_SUFFIXES = {".elf", ".axf", ".out"}
@@ -96,6 +97,7 @@ class DiagPanel(QWidget):
         root.addWidget(split, 1)
         self.retranslate()
         self.refresh_btn.setEnabled(False)
+        bind_state("diag", halt=self.halt_check, elf=self.elf_edit)
 
     def _build_fault(self) -> QGroupBox:
         box = QGroupBox()

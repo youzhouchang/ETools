@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from etools.core.models import ProbeInfo, ProgressInfo, ProgressStage, TargetInfo
@@ -92,6 +94,10 @@ class ProgramController:
 
     def _hotplug_tick(self) -> None:
         if self.host._runner.busy:
+            return
+        # A live session owns the probe. Enumerating USB now only risks
+        # disturbing it, and the list cannot change what we are connected to.
+        if self.host.driver.connected:
             return
         self.host._start_scan(silent=True)
 
@@ -232,17 +238,37 @@ class ProgramController:
 
         self._run_async(self.host.service.scan_probes, on_ok, on_err, quiet_busy=silent)
 
-    def _start_connect(self, probe: ProbeInfo, target: TargetInfo) -> None:
-        self._log(
-            tr(
-                "log.connecting",
-                probe=probe.display_name,
-                target=target.target_override,
+    #: A connect click can land while a background scan holds the runner.
+    #: Wait for it (150 ms steps) instead of dropping the click and leaving the
+    #: panel stuck on "connecting".
+    CONNECT_WAIT_STEPS = 80
+
+    def _start_connect(
+        self,
+        probe: ProbeInfo,
+        target: TargetInfo,
+        on_done: Callable[[bool, str], None] | None = None,
+        _waited: int = 0,
+    ) -> None:
+        """Connect on a worker. ``on_done(ok, message)`` fires on the GUI thread."""
+        if _waited == 0:
+            self._log(
+                tr(
+                    "log.connecting",
+                    probe=probe.display_name,
+                    target=target.target_override,
+                )
             )
-        )
-        self.host.probe_panel.set_connecting()
-        self._set_status(tr("status.probe_connecting"), "warn")
-        self._show_progress(0, tr("status.probe_connecting"))
+            self.host.probe_panel.set_connecting()
+            self._set_status(tr("status.probe_connecting"), "warn")
+            self._show_progress(0, tr("status.probe_connecting"))
+        if self.host._runner.busy and _waited < self.CONNECT_WAIT_STEPS:
+            QTimer.singleShot(150, lambda: self._start_connect(probe, target, on_done, _waited + 1))
+            return
+
+        def finish(ok: bool, message: str) -> None:
+            if on_done is not None:
+                on_done(ok, message)
 
         def on_ok(result) -> None:
             if result.ok:
@@ -266,6 +292,7 @@ class ProgramController:
                 else:
                     self._start_refresh_info()
                 self._auto_preview_chip(details)
+                finish(True, result.message)
             else:
                 from etools.core.probe_errors import ProbeTargetAbsent
 
@@ -283,7 +310,9 @@ class ProgramController:
                     "warn" if absent else "err",
                 )
                 self._log(result.message, not absent)
+                self._hint_serial_lines()
                 self._hide_progress()
+                finish(False, result.message)
 
         def on_err(msg: str) -> None:
             self.host.probe_panel.set_error(msg)
@@ -292,8 +321,25 @@ class ProgramController:
             self.host.target_info_panel.clear()
             self._tools_connected(False)
             self._set_status(tr("status.failed"), "err")
+            finish(False, msg)
 
-        self._run_async(lambda: self.host.service.connect(probe, target), on_ok, on_err)
+        if not self._run_async(lambda: self.host.service.connect(probe, target), on_ok, on_err):
+            self._log(tr("log.connect_busy"), True)
+            on_err(tr("log.connect_busy"))
+
+    def _hint_serial_lines(self) -> None:
+        """Point at DTR/RTS when a serial port is open while the probe fails.
+
+        Many boards wire those lines to NRST or BOOT0, so an open port can hold
+        the chip in reset or in the bootloader and the probe cannot attach.
+        """
+        page = getattr(self.host, "serial_page", None)
+        link = getattr(page, "_link", None)
+        if link is None or not getattr(link, "is_open", False):
+            return
+        settings = link.settings
+        if settings.get("dtr") or settings.get("rts"):
+            self._log(tr("log.connect_serial_lines", port=settings.get("port", "")), True)
 
     def _tools_connected(self, connected: bool) -> None:
         page = getattr(self.host, "program_page", None)

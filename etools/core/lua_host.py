@@ -104,6 +104,7 @@ class LuaHost:
         self._bridges: dict[str, Any] = {}
         self._log_hook: Callable[[str], None] | None = None
         self._done_hook: Callable[[bool, str], None] | None = None
+        self._flash_writes = True
 
     # -- capability ----------------------------------------------------
 
@@ -134,12 +135,31 @@ class LuaHost:
 
     # -- script execution ----------------------------------------------
 
-    def run_script(self, source: str) -> None:
-        """Start `source` on a worker thread. Raises LuaError if unavailable."""
+    @staticmethod
+    def check_syntax(source: str) -> str:
+        """Compile *source* without running it. Returns ``""`` or the compiler message."""
+        if not _LUPA:
+            raise LuaError("lupa is not installed")
+        from lupa import LuaRuntime  # type: ignore
+
+        lua = LuaRuntime(register_eval=False, register_builtins=False)
+        compile_ = lua.eval(
+            "function(src) local f, err = load(src, '=script', 't'); return err end"
+        )
+        error = compile_(source)
+        return "" if error is None else str(error)
+
+    def run_script(self, source: str, *, flash_writes: bool = True) -> None:
+        """Start `source` on a worker thread. Raises LuaError if unavailable.
+
+        With ``flash_writes=False`` the script's ``etools.flash`` table can only read
+        (``connected`` and ``read_mem``); erase, program and reset are not installed.
+        """
         if not _LUPA:
             raise LuaError("lupa is not installed")
         if self._running:
             raise LuaError("script already running")
+        self._flash_writes = bool(flash_writes)
         for bridge in list(self._bridges.values()):
             hook = getattr(bridge, "script_started", None)
             if callable(hook):
@@ -201,6 +221,8 @@ class LuaHost:
         lua.globals()["dofile"] = self._blocked("dofile")
         lua.globals()["loadfile"] = self._blocked("loadfile")
         g = lua.globals()
+        self._install_stop_hook(lua)
+        self._install_print(lua)
         for name in ("os", "io", "debug", "package", "require", "python"):
             g[name] = None
         lua.execute(_HARDEN_LUA)
@@ -208,6 +230,20 @@ class LuaHost:
             lua.execute(source)
         except Exception as exc:  # noqa: BLE001
             raise LuaError(str(exc)) from exc
+
+    def _install_stop_hook(self, lua) -> None:
+        """Let Stop interrupt a script that never calls into ETools (e.g. ``while true``)."""
+        install = lua.eval("function(cb) debug.sethook(function() cb() end, '', 10000) end")
+        install(self._check_stop)
+
+    def _install_print(self, lua) -> None:
+        """Send ``print`` to the script console instead of the process stdout."""
+        tostring = lua.globals()["tostring"]
+
+        def _print(*args) -> None:
+            self._emit_log("\t".join(str(tostring(a)) for a in args))
+
+        lua.globals()["print"] = _print
 
     def _blocked(self, name: str):
         def _fn(*_a, **_k):
@@ -347,6 +383,22 @@ class LuaHost:
 
     def _install_flash(self, lua, host) -> None:
         flash = lua.eval("{}")
+        if not self._flash_writes:
+            flash["read_mem"] = lambda addr, size: self._bridge_call(
+                "flash", "read_mem", int(addr), int(size)
+            )
+            flash["connected"] = lambda: bool(
+                self._bridges.get("flash") and self._bridge_call("flash", "connected")
+            )
+            def _denied(*_args, **_kwargs):
+                raise RuntimeError(
+                    "flash writes are disabled in this run (script_run needs allow_flash)"
+                )
+
+            for name in ("erase_all", "erase_range", "program", "reset"):
+                flash[name] = _denied
+            host["flash"] = flash
+            return
         flash["erase_all"] = lambda: self._bridge_call("flash", "erase_all")
         flash["erase_range"] = lambda addr, size: self._bridge_call(
             "flash", "erase_range", int(addr), int(size)

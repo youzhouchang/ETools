@@ -30,8 +30,8 @@ class ScriptService(QObject):
     def set_bridge(self, name: str, bridge) -> None:
         self.host.set_bridge(name, bridge)
 
-    def run_source(self, source: str) -> None:
-        self.host.run_script(source)
+    def run_source(self, source: str, *, flash_writes: bool = True) -> None:
+        self.host.run_script(source, flash_writes=flash_writes)
 
     def run_named(self, name: str) -> None:
         self.host.run_script(script_store.load_script(name))

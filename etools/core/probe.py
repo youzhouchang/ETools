@@ -32,6 +32,7 @@ class ProbeDriver(ABC):
     def __init__(self) -> None:
         self._state = ConnectionState.DISCONNECTED
         self._on_progress: ProgressCallback | None = None
+        self._progress_listeners: list[ProgressCallback] = []
 
     @property
     def state(self) -> ConnectionState:
@@ -43,6 +44,18 @@ class ProbeDriver(ABC):
 
     def set_progress_callback(self, cb: ProgressCallback | None) -> None:
         self._on_progress = cb
+
+    def add_progress_listener(self, cb: ProgressCallback) -> Callable[[], None]:
+        """Also deliver progress to *cb* (besides the UI callback). Returns a remover."""
+        self._progress_listeners.append(cb)
+
+        def remove() -> None:
+            try:
+                self._progress_listeners.remove(cb)
+            except ValueError:
+                pass
+
+        return remove
 
     def _emit(self, message: str, is_error: bool = False) -> None:
         """Convenience: text-only progress (indeterminate)."""
@@ -64,6 +77,11 @@ class ProbeDriver(ABC):
         )
         if self._on_progress:
             self._on_progress(info)
+        for listener in list(self._progress_listeners):
+            try:
+                listener(info)
+            except Exception:  # noqa: BLE001
+                log.debug("progress listener failed", exc_info=True)
 
     def _set_state(self, state: ConnectionState) -> None:
         self._state = state

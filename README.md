@@ -54,7 +54,7 @@ CAN / SSH 终端**工具，并提供地图和可配置仪表盘。
 
 ### MQTT、地图与仪表盘
 
-- MQTT 3.1.1 客户端：QoS 0 发布/订阅、用户名/密码连接（密码不持久化）
+- MQTT 3.1.1 客户端：QoS 0 发布/订阅、用户名/密码连接（密码默认不保存，可勾选「记住密码」）
 - 地图页：按帧序号或字段名绑定 WGS84 经纬度；底图默认高德路网（GCJ-02），也可选 Esri、OSM 或无底图
 - 仪表盘：数值、仪表、条、指示灯、波形，以及固定翼 / 四旋翼 / 方块 / 地平仪；控件可拖到网格上调整位置和大小
 - 字段列表与仪表盘切换，工程保存为 JSON；串口、网络和 MQTT 共用数据帧
@@ -66,6 +66,35 @@ CAN / SSH 终端**工具，并提供地图和可配置仪表盘。
 - **会话收藏**（host/user/port/私钥，密码不落盘）
 - 主机密钥：未知主机弹窗确认信任，不匹配直接拒绝
 - SFTP 上传 / 下载 / 删除 / 上级目录 / 新建目录（路径持久化）
+
+### MCP 服务（让 AI Agent 接入 ETools）
+
+左侧「MCP」页可在本机启动一个 MCP 服务（Streamable HTTP，默认 `http://127.0.0.1:8765/mcp`），让 Cursor、Claude 等 Agent 直接读取仿真器、串口、网口、CAN、MQTT 的实时状态与收发数据，用来定位和排查问题。
+
+- 使用：在 MCP 页点「启动」，复制页面上生成的客户端配置（Cursor / Claude Desktop / Claude Code / curl），粘贴到 Agent 的 MCP 设置中；Agent 先调用 `get_overview` 获取全局状态和排查提示。
+- 只读工具（默认可用）：
+  - 总览与排错：`get_overview`、`link_status`、`get_app_log`、`log_search`（文本 / 正则 / 级别 / 时间窗）、`get_errors`（带分类、含义和处理建议的最近错误）、`diagnose_connection`（规则化解释“为什么连不上”）、`get_tasks`、`get_file_roots`、`job_status / job_list / job_cancel`。
+  - 数据：`traffic_read`（按 `after_seq` 游标增量读取）、`traffic_wait_for`、`can_heartbeats`、`can_decode`（用 DBC 解成物理量）。
+  - 探针读：`probe_list / status / core_state / read_memory`、`probe_read_flash`、`probe_dump_memory`（大块存文件并返回 SHA-256）、`probe_read_uid`、`probe_option_bytes_read`、`probe_verify_image`（只读比对固件，不复位）、`probe_read_peripheral`（SVD 寄存器 + 位域解码）、`probe_read_variable`（按 ELF 符号和 DWARF 类型读全局变量 / 结构体 / 数组）、`probe_symbolize`（地址 → 函数+偏移 / 文件:行）、`probe_rtos_threads`、`probe_diagnose_fault`（故障位解释 + PC/LR 符号化）。
+  - 协议：`modbus_read`、`canopen_sdo_read`（含分段上传）、`sftp_list`、`util_checksum`、`util_convert`。
+  - Lua：`script_list / read / check`（只编译，不运行）、`script_status`。
+- 控制工具（需勾选「允许控制」，默认关闭）：`serial_open / close / send / set_lines / transact`、`net_open / send / close / transact`、`can_send`、`modbus_write`、`canopen_sdo_write`、`canopen_nmt`、`probe_connect / disconnect / reset / halt / resume`、`probe_write_memory`、`probe_write_peripheral`、`rtt_start / stop / write / status`、`swo_start / stop / status`、`script_save`、`script_run`（默认 `etools.flash` 只读）、`script_stop`、`sftp_get`。
+- 危险工具（需再勾选「允许危险操作」，**且每次调用都会弹窗由你确认**）：`flash_erase`、`flash_program`、`option_bytes_write`（弹窗列出每个字段的改动，解除读保护会提示“将擦除整片 Flash”，RDP Level 2 一律拒绝）、`serial_file_transfer`、`sftp_put`、`ssh_exec`，以及 `script_run allow_flash=true`。耗时操作以任务方式运行，返回 `job_id` 后用 `job_status` 轮询。
+- 安全：
+  - 只监听 `127.0.0.1`，校验 Host / Origin（防 DNS 重绑定）并要求 Bearer 令牌；令牌保存在独立的 0600 文件中，不写入 `config.json`。
+  - 文件读取白名单：Agent 只能读取 MCP 输出目录（配置目录下的 `mcp_files`）、「烧录」页当前固件所在目录（仅该目录下的文件），以及你在 MCP 页「允许 Agent 读取的文件夹」里添加的目录；并且按用途限制扩展名（固件 / ELF / SVD / DBC / EDS / Lua）。Agent 生成的文件只写入输出目录，文件名会被清理。
+  - 写内存策略：只允许写 RAM 和普通外设寄存器；Flash、选项字节、Flash 控制器寄存器（STM32 / GD32 / AT32 / nRF）和 0xE0000000 以上的内核系统区一律拒绝；未识别芯片系列时只允许写 RAM。
+  - SSH / SFTP 只使用「终端」页已经连接的会话，Agent 接触不到密码或私钥。
+  - 单次返回内容限制在 60k 字符。
+- 仅支持 stdio 的客户端可使用 `python -m etools.mcp_stdio --url http://127.0.0.1:8765/mcp`（令牌通过环境变量 `ETOOLS_MCP_TOKEN` 传入）转发。
+
+## 设置记忆
+
+界面里的选项（勾选、下拉、数值、芯片 / 仿真器选择、最后打开的工具页等）会自动保存到配置目录的 `config.json`，重启后恢复，无需重复设置。只有会隐藏数据或弹出文件对话框的临时项（接收过滤、暂停、自动保存日志）以及SSH / MQTT 密码默认不保存。
+
+**记住密码（可选）**：SSH 终端与 MQTT 登录表单有「记住密码」复选框，只有勾选才会保存；取消勾选即删除。密码单独存放在配置目录的 `secrets.json`（权限 0600，明文，与 ssh 私钥同级的保护），不会进入 `config.json`，也不会被项目配置导出或分享。涉及敏感账号的密码请不要勾选。MCP 访问令牌保存在配置目录的 `mcp_token`（0600），重启后保持不变。
+
+MCP 的「允许控制」「允许危险操作」出于安全**不会被记住**，每次启动后需重新开启；关闭「需要访问令牌」时，Agent 只能读取，且该开关同样不被记住。请勿把 MCP 端口经 SSH / 端口映射暴露给他人。
 
 ## 项目配置与联调
 

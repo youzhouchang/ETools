@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from etools.core import modbus
 from etools.i18n import tr
+from etools.ui.persist import bind_state
 
 
 class ModbusDialog(QDialog):
@@ -101,6 +102,14 @@ class ModbusDialog(QDialog):
         self.func.currentIndexChanged.connect(self._refresh_preview)
         self.value.textChanged.connect(self._refresh_preview)
         self._on_mode_changed()
+        bind_state(
+            "modbus",
+            slave=self.slave,
+            func=self.func,
+            addr=self.addr,
+            count=self.count,
+            value=self.value,
+        )
         self._refresh_preview()
 
     def _on_mode_changed(self) -> None:

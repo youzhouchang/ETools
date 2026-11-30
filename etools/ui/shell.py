@@ -44,6 +44,7 @@ TOOL_ORDER: list[tuple[str, str]] = [
     ("can", "tool-can"),
     ("terminal", "tool-terminal"),
     ("script", "tool-script"),
+    ("mcp", "tool-mcp"),
 ]
 
 _RAIL_BTN = 48
