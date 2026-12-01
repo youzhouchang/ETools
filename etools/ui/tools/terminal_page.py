@@ -140,6 +140,7 @@ class TerminalPage(ToolPage):
         term_lay = term_box.layout()
         self.term = TerminalView()
         self.term.setObjectName("logView")
+        self.term.remember("terminal.ssh")
         self.term.send_bytes.connect(self._on_shell_bytes)
         self.term.viewport().installEventFilter(self)
         self.term.document().setMaximumBlockCount(10000)
@@ -367,10 +368,30 @@ class TerminalPage(ToolPage):
         st.polish(self.conn_btn)
 
     def _set_ready(self, on: bool) -> None:
-        self.cmd.setEnabled(on)
-        self.exec_btn.setEnabled(on)
+        """Session up (*on*) or down: locks the login fields and gates the command row."""
+        self._lock_login(on)
+        self._set_commands_enabled(on)
+
+    def _lock_login(self, locked: bool) -> None:
+        # The login is fixed while the session is up; disconnect to change it.
+        for field in (
+            self.host,
+            self.user,
+            self.port,
+            self.password,
+            self.key_edit,
+            self.key_browse,
+            self.remember_pass,
+            self.session_combo,
+        ):
+            field.setEnabled(not locked)
+
+    def _set_commands_enabled(self, enabled: bool) -> None:
+        """The command row alone (it is also paused while one command runs)."""
+        self.cmd.setEnabled(enabled)
+        self.exec_btn.setEnabled(enabled)
         for btn in self._quick_btns:
-            btn.setEnabled(on)
+            btn.setEnabled(enabled)
 
     def _run_quick(self, command: str) -> None:
         self.cmd.setText(command)
@@ -719,7 +740,7 @@ class TerminalPage(ToolPage):
             return text, self._ssh.exec_command(text)
 
         def ok(result) -> None:
-            self._set_ready(self._opened)
+            self._set_commands_enabled(self._opened)
             _cmd, (status, out, err) = result
             if out:
                 self._log(out.rstrip())
@@ -728,12 +749,12 @@ class TerminalPage(ToolPage):
             self._log(f"[exit {status}]")
 
         def fail(msg: str) -> None:
-            self._set_ready(self._opened)
+            self._set_commands_enabled(self._opened)
             self._log(tr("term.err", err=msg))
 
         if self._runner.start(work, ok, fail):
             self.cmd.clear()
-            self._set_ready(False)
+            self._set_commands_enabled(False)  # login stays locked: the session is still up
             self._log(f"$ {text}")
 
     def shutdown(self) -> None:

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from etools.core.probe_io import PROBE_LOCK
 from etools.i18n import tr as _tr
 from etools.logger import get_logger
+from etools.ui.widgets.text_style import TextStyler
 
 log = get_logger("ui.swv")
 
@@ -352,6 +353,7 @@ class SwvPanel(QWidget):
             view.setObjectName("logView")
             view.setReadOnly(True)
             view.setMaximumBlockCount(MAX_VIEW_LINES)
+            TextStyler(view).bind("swo.view")
             self._views[p] = view
             self.tabs.addTab(view, _tr("swv.port_tab", port=p))
 

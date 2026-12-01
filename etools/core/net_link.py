@@ -7,6 +7,8 @@ import socket
 import threading
 from collections.abc import Callable
 
+from etools.errors import open_tcp
+
 
 def peer_label(addr: tuple[str, int] | None) -> str:
     if not addr:
@@ -53,7 +55,7 @@ class NetLink:
 
     def connect_tcp_client(self, host: str, port: int) -> None:
         self.close()
-        sock = socket.create_connection((host, int(port)), timeout=5.0)
+        sock = open_tcp(host, port, 5.0)
         sock.settimeout(0.2)
         self._sock = sock
         self._mode = "tcp-client"

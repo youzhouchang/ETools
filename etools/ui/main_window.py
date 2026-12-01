@@ -257,6 +257,7 @@ class MainWindow(QMainWindow):
         self._refresh_status_bar()
         if hasattr(self.shell, "tool_changed"):
             self.shell.tool_changed.connect(self._on_tool_changed)
+        self._sync_menus(self.shell.current_tool)
 
         self.apply_theme(get_config().theme or "dark")
         self.program = ProgramController(self)
@@ -335,6 +336,7 @@ class MainWindow(QMainWindow):
         key = f"tool.{tool_id}"
         label = tr(key) if key else tool_id
         self.tool_badge.setText(label)
+        self._sync_menus(tool_id)
         self.setWindowTitle(f"{__app_name__}  ·  {label}")
 
     def _build_menu(self) -> None:
@@ -367,6 +369,10 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addAction(a_quit)
 
+        # Follows the active tool: filled from that tool's toolbar when it opens.
+        self._tool_menu = mb.addMenu("")
+        self._tool_menu.aboutToShow.connect(self._fill_tool_menu)
+
         m_fw = mb.addMenu(tr("menu.firmware"))
         a_prog = act(tr("act.program"), "program", "F5")
         a_erase = act(tr("act.erase"), "erase", "")
@@ -378,6 +384,7 @@ class MainWindow(QMainWindow):
         self._flash_menu_actions = dict(
             program=a_prog, erase=a_erase, verify=a_verify, reset=a_reset, read=a_read_chip
         )
+        self._firmware_menu = m_fw
 
         m_view = mb.addMenu(tr("menu.view"))
         a_hex = act(tr("act.hex"), "hex", "Ctrl+H")
@@ -389,6 +396,8 @@ class MainWindow(QMainWindow):
         a_eye.setToolTip(tr("mon.eye_care_tip"))
         m_view.addAction(a_hex)
         m_view.addAction(a_eye)
+        # Entries that only make sense for firmware work; hidden on the other tools.
+        self._firmware_only_actions = [a_open, a_batch, a_hex]
         a_eye.toggled.connect(TrafficView.set_eye_care)
 
         m_help = mb.addMenu(tr("menu.help"))
@@ -416,6 +425,43 @@ class MainWindow(QMainWindow):
         a_settings.triggered.connect(self._show_settings)
         a_shortcuts.triggered.connect(self._show_shortcuts)
         a_batch.triggered.connect(self._show_batch_program)
+        if getattr(self, "shell", None) is not None:
+            self._sync_menus(self.shell.current_tool)
+
+    def _sync_menus(self, tool_id: str) -> None:
+        """Show the menus that belong to the active tool.
+
+        Firmware actions (open image, program, erase, hex view) appear on the Program
+        tool only. Every other tool gets a menu named after it, listing the same actions
+        as its toolbar, so the menu bar never offers commands that do nothing there.
+        """
+        on_program = tool_id == "program"
+        self._firmware_menu.menuAction().setVisible(on_program)
+        for action in self._firmware_only_actions:
+            # A hidden action also stops its keyboard shortcut from firing.
+            action.setVisible(on_program)
+            action.setEnabled(on_program)
+        bar = self.shell.toolbars.get(tool_id) if getattr(self, "shell", None) else None
+        has_actions = bar is not None and any(not a.isSeparator() for a in bar.actions())
+        show_tool = not on_program and has_actions
+        self._tool_menu.setTitle(tr(f"tool.{tool_id}"))
+        self._tool_menu.menuAction().setVisible(show_tool)
+
+    def _fill_tool_menu(self) -> None:
+        """Mirror the active tool's toolbar into its menu, with current text and state."""
+        menu = self._tool_menu
+        menu.clear()
+        bar = self.shell.toolbars.get(self.shell.current_tool)
+        if bar is None:
+            return
+        for source in bar.actions():
+            if source.isSeparator():
+                menu.addSeparator()
+                continue
+            item = menu.addAction(source.icon(), source.text())
+            item.setEnabled(source.isEnabled())
+            item.setToolTip(source.toolTip())
+            item.triggered.connect(lambda _checked=False, act=source: act.trigger())
 
     def _schedule_startup_update_check(self) -> None:
         QTimer.singleShot(1500, self._startup_update_check)

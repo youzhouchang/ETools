@@ -15,6 +15,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 
+from etools.errors import describe_error, is_expected_error
 from etools.logger import get_logger
 
 log = get_logger("ui.runtime")
@@ -67,8 +68,12 @@ class Worker(QObject):
                 return
             self.finished.emit(result)
         except Exception as exc:  # noqa: BLE001
-            log.exception("worker error")
-            self.failed.emit(str(exc))
+            if is_expected_error(exc):
+                # Refused connection, missing port, silent probe: one line, no traceback.
+                log.warning("operation failed: %s", describe_error(exc))
+            else:
+                log.exception("worker error")
+            self.failed.emit(describe_error(exc))
 
 
 class OpRunner(QObject):

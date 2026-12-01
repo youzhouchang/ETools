@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from etools.core.capture_buffer import KIND_RX, KIND_STATUS, KIND_TX, CaptureBuffer
 from etools.core.hextext import parse_hex_input as parse_hex_input  # noqa: F401
 from etools.i18n import tr
+from etools.ui.widgets.text_style import TextStyler
 
 MAX_VIEW_CHARS = 400_000
 MAX_RECORD_BYTES = 64 * 1024
@@ -313,6 +314,8 @@ class TrafficView(QWidget):
         self.view.setPlaceholderText(tr("serial.placeholder"))
         self.view.setMinimumHeight(80)
         root.addWidget(self.view, 1)
+        # Right-click font / size / color menu; the eye-care theme is its base sheet.
+        self.styler = TextStyler(self.view)
         self._apply_eye_care(self._load_eye_care())
         # Ctrl+S saves the log; Ctrl+F focuses the filter box.
         from PySide6.QtGui import QKeySequence, QShortcut
@@ -358,6 +361,8 @@ class TrafficView(QWidget):
             merge_ms=self.merge_spin,
             more=self.more_toggle,
         )
+        # Font / size / colors chosen from the right-click menu.
+        self.styler.bind(f"traffic.{scope}")
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -517,7 +522,7 @@ class TrafficView(QWidget):
         self.eye_care_check.setChecked(bool(on))
         self.eye_care_check.blockSignals(False)
         if on:
-            self.view.setStyleSheet(
+            self.styler.set_base_sheet(
                 "QPlainTextEdit#logView {"
                 " background: #CCE8CF;"
                 " color: #1F3D24;"
@@ -531,7 +536,7 @@ class TrafficView(QWidget):
                 "}"
             )
         else:
-            self.view.setStyleSheet("")
+            self.styler.set_base_sheet("")
 
     def _on_auto_log_toggled(self, on: bool) -> None:
         self._close_auto_log()

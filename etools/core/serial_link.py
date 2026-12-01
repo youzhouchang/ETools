@@ -58,6 +58,8 @@ class PortEntry:
     detail: str = ""
     #: The port belongs to a debug probe (ST-Link VCP, DAPLink, J-Link CDC).
     debug_probe: bool = False
+    #: A USB serial adapter or CDC device (ttyACM / ttyUSB), as opposed to a legacy ttyS.
+    usb: bool = False
 
     @property
     def label(self) -> str:
@@ -148,7 +150,9 @@ def list_serial_ports(*, probe: bool = False) -> list[PortEntry]:
             # Never open a debug probe's own COM port just to classify it.
             if probe and not on_probe:
                 status, detail = probe_port(device)
-            found[device] = PortEntry(device, desc, status, detail, on_probe)
+            hwid = str(getattr(p, "hwid", "") or "")
+            is_usb = getattr(p, "vid", None) is not None or hwid.upper().startswith("USB")
+            found[device] = PortEntry(device, desc, status, detail, on_probe, is_usb)
     except ImportError:
         pass
 
@@ -165,7 +169,8 @@ def list_serial_ports(*, probe: bool = False) -> list[PortEntry]:
         name = entry.device.upper()
         if name.startswith("COM") and name[3:].isdigit():
             return (0, f"{int(name[3:]):05d}")
-        return (1, name)
+        # USB adapters before the legacy ttyS0..ttyS31 placeholders.
+        return (1 if entry.usb else 2, name)
 
     return sorted(found.values(), key=_sort_key)
 

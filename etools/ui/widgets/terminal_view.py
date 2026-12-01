@@ -6,6 +6,8 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QFontDatabase, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QWidget
 
+from etools.ui.widgets.text_style import TextStyler
+
 
 class TerminalView(QPlainTextEdit):
     """Read-mostly console used by serial terminal / SSH output.
@@ -39,6 +41,12 @@ class TerminalView(QPlainTextEdit):
         self.document().setDocumentMargin(6.0)
         if interactive:
             self.setReadOnly(False)
+        # Right-click font / size / color menu (taken after the base font is final).
+        self.styler = TextStyler(self)
+
+    def remember(self, scope: str) -> None:
+        """Restore and persist the text style chosen from the right-click menu."""
+        self.styler.bind(scope)
 
     def set_wrap(self, wrap: bool) -> None:
         self.setLineWrapMode(

@@ -7,11 +7,31 @@ import logging.handlers
 import sys
 
 from etools.config import get_log_dir
+from etools.errors import describe_error, is_expected_error
 
 _FMT = "%(asctime)s [%(levelname)-5s] %(name)s: %(message)s"
 _DATEFMT = "%H:%M:%S"
 _LOG_MAX_BYTES = 5 * 1024 * 1024
 _LOG_BACKUPS = 3
+
+
+class ExpectedErrorFilter(logging.Filter):
+    """Log an environment failure as one line instead of a traceback.
+
+    ``log.exception(...)`` is right for a bug, but a refused connection or an unplugged
+    probe is routine. The record keeps its message, gains the readable reason and loses
+    the stack.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        info = record.exc_info
+        if info and info[1] is not None and is_expected_error(info[1]):
+            reason = describe_error(info[1])
+            record.msg = f"{record.getMessage()}: {reason}"
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+        return True
 
 
 def setup_logging(level: int = logging.INFO) -> logging.Logger:
@@ -25,6 +45,7 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
 
     console = logging.StreamHandler(sys.stderr)
     console.setFormatter(formatter)
+    console.addFilter(ExpectedErrorFilter())
     root.addHandler(console)
 
     log_dir = get_log_dir()
@@ -38,6 +59,7 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     )
+    file_handler.addFilter(ExpectedErrorFilter())
     root.addHandler(file_handler)
 
     return logging.getLogger("etools")

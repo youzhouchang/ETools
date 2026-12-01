@@ -6,7 +6,10 @@ The field list and the live dashboard are two views of one JSON project.
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QColorDialog,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -16,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -25,11 +29,16 @@ from PySide6.QtWidgets import (
 from etools.core.dashboard import (
     ATTITUDE_MODES,
     ATTITUDE_SHAPES,
+    HISTORY_MAX,
+    HISTORY_MIN,
+    MAX_DECIMALS,
+    STYLES,
     WIDGET_TYPES,
     DashWidget,
     ensure_layout,
     lookup,
     new_widget,
+    normalize_color,
     project_from_json,
     project_to_json,
 )
@@ -64,6 +73,15 @@ _ATTITUDE_SHAPE_KEYS = {
     "cube": "dash.shape.cube",
     "horizon": "dash.shape.horizon",
 }
+_STYLE_KEYS = {
+    "arc": "dash.style.arc",
+    "half": "dash.style.half",
+    "ring": "dash.style.ring",
+    "horizontal": "dash.style.horizontal",
+    "vertical": "dash.style.vertical",
+}
+_ALL_VALUE = ("value", "gauge", "bar", "lamp", "plot")
+_LIMIT_KINDS = ("value", "gauge", "bar")
 _ATTITUDE_DEFAULT_BIND = {
     "euler": "roll,pitch,yaw",
     "quat": "qw,qx,qy,qz",
@@ -118,6 +136,70 @@ class DashboardPage(ToolPage):
         self.max_spin.setFixedHeight(28)
         self.lbl_max = self.form_row(tr("dash.max"), self.max_spin)
 
+        # Appearance and alert properties. Each row only shows for the kinds it affects.
+        self._prop_rows: list[tuple[QLabel, QWidget, str, tuple[str, ...]]] = []
+        self._loading = False
+        self.decimals_spin = QSpinBox()
+        self.decimals_spin.setRange(-1, MAX_DECIMALS)
+        self.decimals_spin.setSpecialValueText(tr("dash.auto"))
+        self.scale_spin = QDoubleSpinBox()
+        self.scale_spin.setRange(-1e9, 1e9)
+        self.scale_spin.setDecimals(6)
+        self.scale_spin.setValue(1.0)
+        self.offset_spin = QDoubleSpinBox()
+        self.offset_spin.setRange(-1e9, 1e9)
+        self.offset_spin.setDecimals(6)
+        self.color_edit = QLineEdit()
+        self.color_edit.setPlaceholderText(tr("dash.color_ph"))
+        self.color_edit.setMaxLength(7)
+        self.color_btn = QPushButton(tr("dash.color_pick"))
+        self.color_btn.setObjectName("ghost")
+        color_host = QWidget()
+        color_row = QHBoxLayout(color_host)
+        color_row.setContentsMargins(0, 0, 0, 0)
+        color_row.setSpacing(6)
+        color_row.addWidget(self.color_edit, 1)
+        color_row.addWidget(self.color_btn)
+        self.style_combo = QComboBox()
+        self.limit_edits: dict[str, QLineEdit] = {}
+        for name in ("warn_low", "warn_high", "crit_low", "crit_high"):
+            edit = QLineEdit()
+            edit.setPlaceholderText(tr("dash.limit_ph"))
+            edit.setToolTip(tr("dash.limit_tip"))
+            self.limit_edits[name] = edit
+        self.spark_check = QCheckBox()
+        self.history_spin = QSpinBox()
+        self.history_spin.setRange(HISTORY_MIN, HISTORY_MAX)
+        self.history_spin.setValue(120)
+        self.on_edit = QLineEdit()
+        self.off_edit = QLineEdit()
+        self.ticks_check = QCheckBox()
+        self.scale_spin.setToolTip(tr("dash.scale_tip"))
+        self.offset_spin.setToolTip(tr("dash.scale_tip"))
+        for key, widget, kinds in (
+            ("dash.style", self.style_combo, ("gauge", "bar")),
+            ("dash.color", color_host, ("value", "gauge", "bar", "lamp")),
+            ("dash.decimals", self.decimals_spin, ("value", "gauge", "bar", "plot")),
+            ("dash.scale", self.scale_spin, ("value", "gauge", "bar", "plot")),
+            ("dash.offset", self.offset_spin, ("value", "gauge", "bar", "plot")),
+            ("dash.warn_low", self.limit_edits["warn_low"], _LIMIT_KINDS),
+            ("dash.warn_high", self.limit_edits["warn_high"], _LIMIT_KINDS),
+            ("dash.crit_low", self.limit_edits["crit_low"], _LIMIT_KINDS),
+            ("dash.crit_high", self.limit_edits["crit_high"], _LIMIT_KINDS),
+            ("dash.sparkline", self.spark_check, ("value",)),
+            ("dash.history", self.history_spin, ("value",)),
+            ("dash.ticks", self.ticks_check, ("gauge",)),
+            ("dash.on_text", self.on_edit, ("lamp",)),
+            ("dash.off_text", self.off_edit, ("lamp",)),
+        ):
+            for control in (widget,):
+                if isinstance(control, (QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox)):
+                    control.setFixedHeight(28)
+            label = self.form_row(tr(key), widget)
+            self._prop_rows.append((label, widget, key, kinds))
+        self.spark_check.setChecked(True)
+        self.ticks_check.setChecked(True)
+
         row = QHBoxLayout()
         self.add_btn = QPushButton(tr("dash.add"))
         self.apply_btn = QPushButton(tr("dash.apply"))
@@ -129,6 +211,10 @@ class DashboardPage(ToolPage):
         host = QWidget()
         host.setLayout(row)
         self.ctx_layout.addWidget(host)
+        self.live_hint = QLabel(tr("dash.live_hint"))
+        self.live_hint.setObjectName("hint")
+        self.live_hint.setWordWrap(True)
+        self.ctx_layout.addWidget(self.live_hint)
         self.lbl_palette = QLabel(tr("dash.palette"))
         self.palette = DashPalette(self._palette_entries())
         self.palette.setToolTip(tr("dash.drag_hint"))
@@ -182,6 +268,20 @@ class DashboardPage(ToolPage):
         self.kind.currentIndexChanged.connect(self._on_kind_changed)
         self.attitude_mode.currentIndexChanged.connect(lambda _=0: self._on_kind_changed())
         self.palette.add_requested.connect(self.canvas.add_widget)
+        self.color_btn.clicked.connect(self._pick_color)
+        # Appearance edits apply to the selected card at once.
+        for edit in (self.title_edit, self.unit_edit, self.color_edit, self.on_edit, self.off_edit):
+            edit.editingFinished.connect(self._live_apply)
+        for edit in self.limit_edits.values():
+            edit.editingFinished.connect(self._live_apply)
+        for spin in (self.min_spin, self.max_spin, self.scale_spin, self.offset_spin):
+            spin.editingFinished.connect(self._live_apply)
+        for spin in (self.decimals_spin, self.history_spin):
+            spin.editingFinished.connect(self._live_apply)
+        self.decimals_spin.valueChanged.connect(lambda _v: self._live_apply())
+        self.style_combo.currentIndexChanged.connect(lambda _i: self._live_apply())
+        self.spark_check.toggled.connect(lambda _c: self._live_apply())
+        self.ticks_check.toggled.connect(lambda _c: self._live_apply())
         self.canvas.changed.connect(self._on_canvas_changed)
         self.canvas.selected.connect(self._on_canvas_selected)
         self._fill_sources()
@@ -206,6 +306,17 @@ class DashboardPage(ToolPage):
         self.lbl_min.setText(tr("dash.min"))
         self.lbl_max.setText(tr("dash.max"))
         self.bind_edit.setPlaceholderText(tr("dash.bind_ph"))
+        for label, _widget, key, _kinds in self._prop_rows:
+            label.setText(tr(key))
+        self.decimals_spin.setSpecialValueText(tr("dash.auto"))
+        self.color_edit.setPlaceholderText(tr("dash.color_ph"))
+        self.color_btn.setText(tr("dash.color_pick"))
+        self.scale_spin.setToolTip(tr("dash.scale_tip"))
+        self.offset_spin.setToolTip(tr("dash.scale_tip"))
+        for edit in self.limit_edits.values():
+            edit.setPlaceholderText(tr("dash.limit_ph"))
+            edit.setToolTip(tr("dash.limit_tip"))
+        self.live_hint.setText(tr("dash.live_hint"))
         self.add_btn.setText(tr("dash.add"))
         self.apply_btn.setText(tr("dash.apply"))
         self.remove_btn.setText(tr("dash.remove"))
@@ -226,6 +337,7 @@ class DashboardPage(ToolPage):
         )
         current_kind = self.kind.currentData()
         current_source = self.source.currentData()
+        self._loading = True
         self._fill_sources()
         self.kind.clear()
         for kind in WIDGET_TYPES:
@@ -246,6 +358,7 @@ class DashboardPage(ToolPage):
         index = self.attitude_shape.findData(current_shape)
         if index >= 0:
             self.attitude_shape.setCurrentIndex(index)
+        self._loading = False
         self._on_kind_changed()
         self._fill_table()
 
@@ -295,6 +408,7 @@ class DashboardPage(ToolPage):
 
     def _on_kind_changed(self, _index: int = 0) -> None:
         kind = str(self.kind.currentData() or "value")
+        self._update_property_rows(kind)
         is_attitude = kind == "attitude3d"
         self.lbl_attitude_mode.setVisible(is_attitude)
         self.attitude_mode.setVisible(is_attitude)
@@ -308,6 +422,22 @@ class DashboardPage(ToolPage):
         self.bind_edit.setPlaceholderText(default_bind)
         if self.bind_edit.text().strip() in ("", "1"):
             self.bind_edit.setText(default_bind)
+
+    def _update_property_rows(self, kind: str) -> None:
+        """Show only the property rows that apply to *kind*, and refill the style list."""
+        for label, widget, _key, kinds in self._prop_rows:
+            visible = kind in kinds
+            label.setVisible(visible)
+            widget.setVisible(visible)
+        current = self.style_combo.currentData()
+        self.style_combo.blockSignals(True)
+        self.style_combo.clear()
+        for style in STYLES.get(kind, ()):
+            self.style_combo.addItem(tr(_STYLE_KEYS[style]), style)
+        index = self.style_combo.findData(current)
+        if index >= 0:
+            self.style_combo.setCurrentIndex(index)
+        self.style_combo.blockSignals(False)
 
     def _show(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -324,7 +454,60 @@ class DashboardPage(ToolPage):
             bind=self.bind_edit.text().strip() or "1",
             mode=str(self.attitude_mode.currentData() or "euler"),
             shape=str(self.attitude_shape.currentData() or "aircraft"),
+            decimals=int(self.decimals_spin.value()),
+            scale=float(self.scale_spin.value()),
+            offset=float(self.offset_spin.value()),
+            color=normalize_color(self.color_edit.text()),
+            style=str(self.style_combo.currentData() or ""),
+            warn_low=self._limit("warn_low"),
+            warn_high=self._limit("warn_high"),
+            crit_low=self._limit("crit_low"),
+            crit_high=self._limit("crit_high"),
+            sparkline=self.spark_check.isChecked(),
+            history=int(self.history_spin.value()),
+            on_text=self.on_edit.text().strip(),
+            off_text=self.off_edit.text().strip(),
+            ticks=self.ticks_check.isChecked(),
         )
+
+    def _limit(self, name: str) -> float | None:
+        """An alert limit field: empty or not a finite number means the limit is off."""
+        text = self.limit_edits[name].text().strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+        return value if value == value and abs(value) != float("inf") else None
+
+    def _pick_color(self) -> None:
+        current = QColor(normalize_color(self.color_edit.text()) or "#3b9eff")
+        chosen = QColorDialog.getColor(current, self, tr("dash.color"))
+        if chosen.isValid():
+            self.color_edit.setText(chosen.name())
+            self._live_apply()
+
+    def _live_apply(self) -> None:
+        """Apply the form to the selected card without touching the others."""
+        if self._loading:
+            return
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self._items):
+            return
+        previous = self._items[row]
+        spec = self._form_spec()
+        # Type, binding and layout are changed only through Apply.
+        for keep in ("type", "bind", "mode", "shape", "row", "col", "row_span", "col_span"):
+            setattr(spec, keep, getattr(previous, keep))
+        if spec == previous:
+            return
+        self._items[row] = spec
+        card = self.canvas.refresh_card(row)
+        if card is not None and self._last_frame:
+            card.push(self._last_frame)
+        self._fill_table(keep_row=row)
+        self._persist()
 
     def _add(self) -> None:
         spec = self._form_spec()
@@ -363,6 +546,13 @@ class DashboardPage(ToolPage):
             return
         spec = self._items[row]
         self.canvas.highlight(row)
+        self._loading = True
+        try:
+            self._load_spec(spec)
+        finally:
+            self._loading = False
+
+    def _load_spec(self, spec: DashWidget) -> None:
         index = self.kind.findData(spec.type)
         if index >= 0:
             self.kind.setCurrentIndex(index)
@@ -377,8 +567,23 @@ class DashboardPage(ToolPage):
         self.unit_edit.setText(spec.unit)
         self.min_spin.setValue(spec.minimum)
         self.max_spin.setValue(spec.maximum)
+        self.decimals_spin.setValue(spec.decimals)
+        self.scale_spin.setValue(spec.scale)
+        self.offset_spin.setValue(spec.offset)
+        self.color_edit.setText(spec.color)
+        style_index = self.style_combo.findData(spec.style)
+        self.style_combo.setCurrentIndex(max(0, style_index))
+        for name, edit in self.limit_edits.items():
+            limit = getattr(spec, name)
+            edit.setText("" if limit is None else f"{limit:g}")
+        self.spark_check.setChecked(spec.sparkline)
+        self.history_spin.setValue(spec.history)
+        self.on_edit.setText(spec.on_text)
+        self.off_edit.setText(spec.off_text)
+        self.ticks_check.setChecked(spec.ticks)
 
-    def _fill_table(self) -> None:
+    def _fill_table(self, keep_row: int = -1) -> None:
+        self.table.blockSignals(keep_row >= 0)
         self.table.setRowCount(len(self._items))
         for row, spec in enumerate(self._items):
             values = [
@@ -391,11 +596,17 @@ class DashboardPage(ToolPage):
             ]
             for col, text in enumerate(values):
                 self.table.setItem(row, col, QTableWidgetItem(text))
+        if keep_row >= 0:
+            self.table.selectRow(keep_row)
+            self.table.blockSignals(False)
 
     def _rebuild(self) -> None:
         ensure_layout(self._items)
         self.canvas.set_items(self._items)
         self._fill_table()
+        if self._last_frame:
+            for card in self.canvas.cards:
+                card.push(self._last_frame)
 
     def _on_canvas_changed(self) -> None:
         self._fill_table()
@@ -479,10 +690,44 @@ class DashboardPage(ToolPage):
         if kind == "attitude3d":
             item.mode = str(spec.get("mode") or "euler")
             item.shape = shape
+        self._apply_lua_look(item, spec)
         self._items.append(item)
         self._rebuild()
         self._persist()
         return len(self._items)
+
+    @staticmethod
+    def _apply_lua_look(item: DashWidget, spec: dict) -> None:
+        """Optional appearance keys of ``dash.add``: decimals, scale, color, limits, ..."""
+
+        def number(key: str) -> float | None:
+            raw = spec.get(key)
+            if raw is None:
+                return None
+            value = float(raw)
+            if value != value or abs(value) == float("inf"):
+                raise ValueError(f"{key} must be a finite number")
+            return value
+
+        for key in ("scale", "offset"):
+            value = number(key)
+            if value is not None:
+                setattr(item, key, value)
+        for key in ("warn_low", "warn_high", "crit_low", "crit_high"):
+            setattr(item, key, number(key))
+        if spec.get("decimals") is not None:
+            item.decimals = max(-1, min(MAX_DECIMALS, int(spec["decimals"])))
+        if spec.get("color") is not None:
+            item.color = normalize_color(spec["color"])
+        style = str(spec.get("style") or "")
+        if style in STYLES.get(item.type, ()):
+            item.style = style
+        if spec.get("sparkline") is not None:
+            item.sparkline = bool(spec["sparkline"])
+        if spec.get("ticks") is not None:
+            item.ticks = bool(spec["ticks"])
+        item.on_text = str(spec.get("on_text") or "")[:24]
+        item.off_text = str(spec.get("off_text") or "")[:24]
 
     def lua_remove(self, index: int) -> bool:
         row = int(index) - 1

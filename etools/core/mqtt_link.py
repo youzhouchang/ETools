@@ -7,6 +7,8 @@ import threading
 import time
 from collections.abc import Callable
 
+from etools.errors import open_tcp
+
 MAX_PACKET_SIZE = 1024 * 1024
 
 
@@ -137,7 +139,7 @@ class MqttLink:
         timeout: float = 8.0,
     ) -> None:
         self.close()
-        sock = socket.create_connection((host, int(port)), timeout=timeout)
+        sock = open_tcp(host, port, timeout)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.sendall(connect_packet(client_id, username, password))

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from etools.core.probe_io import PROBE_LOCK
 from etools.i18n import tr
 from etools.logger import get_logger
+from etools.ui.widgets.text_style import TextStyler
 
 log = get_logger("ui.rtt")
 
@@ -335,6 +336,7 @@ class RttPanel(QWidget):
             view.setObjectName("logView")
             view.setReadOnly(True)
             view.setMaximumBlockCount(MAX_VIEW_LINES)
+            TextStyler(view).bind("rtt.view")
             self._views.append(view)
             self.tabs.addTab(view, tr("rtt.up_tab", n=i))
         self.ch_spin.setRange(0, max(0, n_down - 1))

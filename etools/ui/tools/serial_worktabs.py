@@ -40,6 +40,7 @@ class SerialWorkTabsMixin:
         terminal_bar.addWidget(self.terminal_break)
         terminal_bar.addWidget(self.terminal_clear)
         self.terminal_view = TerminalView(interactive=True)
+        self.terminal_view.remember("serial.terminal")
         self.terminal_view.setPlaceholderText(tr("serial.terminal.placeholder"))
         self.terminal_view.document().setMaximumBlockCount(10000)
         terminal_lay.addLayout(terminal_bar)

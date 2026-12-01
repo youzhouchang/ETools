@@ -173,6 +173,16 @@ class MqttPage(ToolPage):
 
     def _set_open(self, on: bool) -> None:
         self._opened = on
+        # Broker and login are fixed for the life of the session; disconnect to change them.
+        for field in (
+            self.host,
+            self.port,
+            self.client_id,
+            self.user,
+            self.password,
+            self.remember_pass,
+        ):
+            field.setEnabled(not on)
         self.sub_btn.setEnabled(on)
         self.pub_btn.setEnabled(on)
         self.conn_btn.setText(tr("mqtt.disconnect") if on else tr("mqtt.connect"))

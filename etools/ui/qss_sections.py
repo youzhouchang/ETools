@@ -621,20 +621,21 @@ QLabel#dashCaption {{
     padding: 2px 2px 0 2px;
     font-weight: 600;
     font-size: 12px;
-    color: {text};
+    color: {text_dim};
+}}
+QLabel#dashFoot {{
+    background: transparent;
+    border: none;
+    font-size: 12px;
+    color: {text_dim};
 }}
 QWidget#dashCard QLabel {{
     background: transparent;
     border: none;
 }}
 QWidget#dashGrip {{
-    background: {bg_hover};
-    border: 1px solid {border};
-    border-radius: 0;
-}}
-QWidget#dashGrip:hover {{
-    background: {accent};
-    border-color: {accent};
+    background: transparent;
+    border: none;
 }}
 /* Focus ring — one accent outline for keyboard users */
 QLineEdit:focus,

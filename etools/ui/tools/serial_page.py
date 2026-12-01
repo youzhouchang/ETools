@@ -23,6 +23,7 @@ from etools.core.serial_link import (
     PORT_BUSY,
     PORT_ERROR,
     PORT_OK,
+    PORT_UNKNOWN,
     SerialLink,
     list_serial_ports,
 )
@@ -66,6 +67,18 @@ _HISTORY_MAX = 30
 class _RxRelay(QObject):
     received = Signal(bytes)
     failed = Signal(str)
+
+
+def _listed_when_free_only(entry) -> bool:
+    """Whether "only free ports" keeps *entry*.
+
+    Debug-probe ports are never opened to be probed (status unknown), and a USB adapter
+    that is busy or lacks permission must stay visible with its status tag, otherwise
+    ttyACM / ttyUSB would silently vanish. Only dead legacy ports are filtered out.
+    """
+    if entry.status in (PORT_OK, PORT_UNKNOWN):
+        return True
+    return bool(entry.usb or entry.debug_probe)
 
 
 class _PortCombo(QComboBox):
@@ -152,21 +165,26 @@ class SerialPage(
         self.rts = QCheckBox(tr("serial.rts"))
         self.dtr.setChecked(True)
         self.rts.setChecked(True)
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
-        ctrl.addWidget(self.dtr)
-        ctrl.addWidget(self.rts)
-        ctrl.addStretch(1)
-        wrap = QWidget()
-        wrap.setLayout(ctrl)
-        self.lbl_ctrl = self.form_row(tr("serial.flow"), wrap)
-
         self.flow = QComboBox()
         self.flow.addItem(tr("serial.flow.none"), "none")
         self.flow.addItem(tr("serial.flow.software"), "software")
         self.flow.addItem(tr("serial.flow.hardware"), "hardware")
         self.flow.setFixedHeight(28)
-        self.lbl_flow = self.form_row(tr("serial.flow_mode"), self.flow)
+        self.flow.setToolTip(tr("serial.flow_mode"))
+        self.flow.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.flow.setMinimumContentsLength(3)
+        # DTR, RTS and the flow-control mode share one row; the row label covers all three.
+        ctrl = QHBoxLayout()
+        ctrl.setContentsMargins(0, 0, 0, 0)
+        ctrl.setSpacing(6)
+        ctrl.addWidget(self.dtr)
+        ctrl.addWidget(self.rts)
+        ctrl.addWidget(self.flow, 1)
+        wrap = QWidget()
+        wrap.setLayout(ctrl)
+        self.lbl_ctrl = self.form_row(tr("serial.flow"), wrap)
 
         self.encoding = QComboBox()
         for value, label in ENCODINGS:
@@ -468,7 +486,7 @@ class SerialPage(
         self.lbl_parity.setText(tr("serial.parity"))
         self.lbl_stop.setText(tr("serial.stopbits"))
         self.lbl_ctrl.setText(tr("serial.flow"))
-        self.lbl_flow.setText(tr("serial.flow_mode"))
+        self.flow.setToolTip(tr("serial.flow_mode"))
         self.flow.setItemText(0, tr("serial.flow.none"))
         self.flow.setItemText(1, tr("serial.flow.software"))
         self.flow.setItemText(2, tr("serial.flow.hardware"))
@@ -760,10 +778,14 @@ class SerialPage(
         self.baud.blockSignals(False)
 
     def _set_params_enabled(self, enabled: bool) -> None:
-        """Port selection stays locked while open; line settings remain editable."""
-        self.port_combo.setEnabled(enabled)
-        for w in (self.baud, self.data, self.parity, self.stop, self.flow):
-            w.setEnabled(True)
+        """While the port is open only the baud rate can still be changed.
+
+        The port and the frame format (data bits, parity, stop bits, flow control) are
+        fixed until the port is closed; the baud rate stays live for auto-detection.
+        """
+        for widget in (self.port_combo, self.data, self.parity, self.stop, self.flow):
+            widget.setEnabled(enabled)
+        self.baud.setEnabled(True)
 
     def _refresh_ports(self, *, probe: bool = True) -> None:
         self._apply_port_list(list_serial_ports(probe=probe or self._only_free))
@@ -805,7 +827,7 @@ class SerialPage(
                 status = tr("serial.port_error")
             else:
                 status = ""
-            if only_free and entry.device != active and entry.status != PORT_OK:
+            if only_free and entry.device != active and not _listed_when_free_only(entry):
                 continue
             label = entry.label if not status else f"{entry.label}  [{status}]"
             rows.append((label, entry.device))
@@ -993,9 +1015,7 @@ class SerialPage(
                 self.traffic.append_status(tr("serial.reconnect_ok", port=port))
                 return
             self._reconnect_delay_ms = min(8000, max(500, self._reconnect_delay_ms * 2))
-            self.traffic.append_status(
-                tr("serial.reconnect_wait", ms=self._reconnect_delay_ms)
-            )
+            self.traffic.append_status(tr("serial.reconnect_wait", ms=self._reconnect_delay_ms))
             self._schedule_reconnect()
 
         self._open_selected_port(quiet=True, on_done=finished)

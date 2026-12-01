@@ -255,17 +255,37 @@ class DashCanvas(QWidget):
         self._cards = []
         self._hint.hide()
         for spec in self._items:
-            card = DashCard(spec, self)
-            card.caption.setCursor(Qt.CursorShape.OpenHandCursor)
-            card.setAcceptDrops(True)
-            card.installEventFilter(self)
-            for child in card.findChildren(QWidget):
-                child.installEventFilter(self)
-            card.show()
-            self._cards.append(card)
+            self._cards.append(self._make_card(spec))
         if 0 <= self._selected_index < len(self._cards):
             self.highlight(self._selected_index)
         self.relayout()
+
+    def _make_card(self, spec: DashWidget) -> DashCard:
+        card = DashCard(spec, self)
+        card.caption.setCursor(Qt.CursorShape.OpenHandCursor)
+        card.setAcceptDrops(True)
+        card.installEventFilter(self)
+        for child in card.findChildren(QWidget):
+            child.installEventFilter(self)
+        card.show()
+        return card
+
+    def refresh_card(self, index: int) -> DashCard | None:
+        """Rebuild one card after its spec changed, leaving the others (and 3D views) alone."""
+        if not 0 <= index < len(self._items) or index >= len(self._cards):
+            return None
+        self._release_grab()
+        self._resizing = None
+        self._moving = None
+        old = self._cards[index]
+        old.hide()
+        old.deleteLater()
+        card = self._make_card(self._items[index])
+        self._cards[index] = card
+        if index == self._selected_index:
+            card.set_selected(True)
+        self.relayout()
+        return card
 
     def _card_for(self, watched) -> DashCard | None:
         widget = watched if isinstance(watched, QWidget) else None

@@ -505,6 +505,7 @@ class EthernetPage(LinkToolPage):
             self._link.close()
             self._opened = False
             self._peer_connected = False
+            self._set_params_locked(False)
             self._set_send_enabled(False)
             self._refresh_peers()
             self._on_proto_changed()
@@ -549,9 +550,7 @@ class EthernetPage(LinkToolPage):
 
         self._connect_cancel = threading.Event()
         self.conn_btn.setText(tr("connection.cancel"))
-        self.proto.setEnabled(False)
-        self.host.setEnabled(False)
-        self.port.setEnabled(False)
+        self._set_params_locked(True)
 
         def done(_result=None):
             if self._connect_cancel.is_set():
@@ -574,12 +573,15 @@ class EthernetPage(LinkToolPage):
 
     def _connect_finished(self) -> None:
         self.conn_btn.setEnabled(True)
-        self.proto.setEnabled(not self._opened)
-        self.host.setEnabled(not self._opened)
-        self.port.setEnabled(not self._opened)
+        self._set_params_locked(self._opened)
         self.conn_btn.setText(tr("net.disconnect") if self._opened else tr("net.connect"))
         self._repaint_btn()
         self._refresh_peers()
+
+    def _set_params_locked(self, locked: bool) -> None:
+        """Connection fields cannot change while a link is being opened or is open."""
+        for field in (self.proto, self.host, self.port, self.local_port):
+            field.setEnabled(not locked)
 
     def _set_send_enabled(self, enabled: bool) -> None:
         self.send_btn.setEnabled(enabled)
@@ -750,6 +752,7 @@ class EthernetPage(LinkToolPage):
         self.traffic.append_status(tr("net.err", err=message))
         self._opened = False
         self._peer_connected = False
+        self._set_params_locked(False)
         self._set_send_enabled(False)
         self._refresh_peers()
         self._on_proto_changed()

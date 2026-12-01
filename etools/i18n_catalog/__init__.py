@@ -12,6 +12,7 @@ from etools.i18n_catalog import (
     serial,
     studio,
     terminal,
+    textstyle,
 )
 
 CATALOGS = (
@@ -26,4 +27,5 @@ CATALOGS = (
     link,
     studio,
     mcp,
+    textstyle,
 )
