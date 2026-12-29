@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -315,7 +315,7 @@ class ToolShell(QWidget):
                 page.state_changed.connect(self.refresh_action_states)
             runner = getattr(page, "_runner", None)
             if runner is not None and hasattr(runner, "busy_changed"):
-                runner.busy_changed.connect(lambda _busy: self.refresh_action_states())
+                runner.busy_changed.connect(self.refresh_action_states)
             flash = getattr(page, "flash_panel", None)
             changed = getattr(flash, "availability_changed", None)
             if changed is not None:
@@ -323,7 +323,7 @@ class ToolShell(QWidget):
             svc = getattr(page, "svc", None)
             done = getattr(svc, "done", None)
             if done is not None:
-                done.connect(lambda *_args: self.refresh_action_states())
+                done.connect(self.refresh_action_states)
 
     def refresh_rail_icons(self, theme: Theme | None = None) -> None:
         t = theme or get_theme(get_config().theme)
@@ -391,8 +391,9 @@ class ToolShell(QWidget):
             button.setText(tr(f"tool.{key}") if visible else "")
         self.set_rail_collapsed(self._rail_collapsed)
 
+    @Slot()
     def refresh_action_states(self) -> None:
-        if getattr(self, "_refreshing", False):
+        if getattr(self, "_shutting_down", False) or getattr(self, "_refreshing", False):
             return
         self._refreshing = True
         try:
@@ -448,6 +449,7 @@ class ToolShell(QWidget):
                     action.setEnabled(not busy)
 
     def shutdown(self) -> None:
+        self._shutting_down = True
         for key, page in self._pages.items():
             if hasattr(page, "shutdown"):
                 try:

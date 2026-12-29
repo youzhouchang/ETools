@@ -1340,6 +1340,22 @@ def test_mcp_lab_tools(win, mcp_schema):
     assert call(win, "debug_workflow", {"template": "firmware_verify"})["isError"]
 
 
+def wait_for_plan(win, job_id):
+    # Count elapsed time, not the number of fast status requests completed
+    # before the GUI's 15 ms queue pump gets a turn.
+    key = {"job_id": job_id}
+    deadline = time.monotonic() + 15
+    while True:
+        job = data(call(win, "job_status", key))
+        if job["state"] != "running":
+            return job
+        if time.monotonic() >= deadline:
+            call(win, "job_cancel", key)
+            pytest.fail(f"Plan did not finish: {job}")
+        QApplication.instance().processEvents()
+        time.sleep(0.01)
+
+
 def test_lua_plan(win):
     pytest.importorskip("lupa")
     cases = [{"source": "print('ok')", "expect": "ok"}, {"source": "print('no')", "expect": "yes"}]
@@ -1349,10 +1365,7 @@ def test_lua_plan(win):
         "isError"
     ]
     plan = data(call(win, "test_plan", {"cases": cases, "repeat": 2}))
-    for _ in range(100):
-        job = data(call(win, "job_status", {"job_id": plan["job_id"]}))
-        if job["state"] != "running":
-            break
+    job = wait_for_plan(win, plan["job_id"])
     assert job["state"] == "done", job
     assert job["result"]["failed"] == job["result"]["passed"] == 2
     assert job["result"]["p95_run_ms"] > 0
@@ -1365,10 +1378,7 @@ def test_lua_plan(win):
     plan = data(
         call(win, "test_plan", {"cases": [{"name": saved["name"]}], "repeat": 4, "fail_fast": True})
     )
-    for _ in range(100):
-        job = data(call(win, "job_status", {"job_id": plan["job_id"]}))
-        if job["state"] != "running":
-            break
+    job = wait_for_plan(win, plan["job_id"])
     assert job["result"]["checks"] == {"total": 1, "failed": 1}
     assert job["result"]["skipped"] == 3
 
@@ -1471,9 +1481,5 @@ def test_plan_cancellation_releases_links(win):
     key = {"job_id": job["job_id"]}
     assert call(win, "serial_send", {"data": "blocked"})["isError"]
     data(call(win, "job_cancel", key))
-    for _ in range(150):
-        state = data(call(win, "job_status", key))["state"]
-        if state != "running":
-            break
-    assert state == "cancelled"
+    assert wait_for_plan(win, job["job_id"])["state"] == "cancelled"
     assert not win.mcp_service.sessions.busy

@@ -10,6 +10,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from PySide6.QtCore import QObject, Qt, Slot
+
 from etools.core import script_store
 from etools.core.lua_host import LuaError, LuaHost
 from etools.core.mcp_server import ACCESS_CONTROL, ToolError
@@ -24,10 +26,11 @@ _DEFAULT_TIMEOUT_S = 30.0
 _MAX_TIMEOUT_S = 600.0
 
 
-class _Recorder:
+class _Recorder(QObject):
     """Collects the script's log lines and its final result (thread safe)."""
 
-    def __init__(self) -> None:
+    def __init__(self, parent) -> None:
+        super().__init__(parent)
         self._lock = threading.Lock()
         self._lines: deque[str] = deque(maxlen=2000)
         self.total = self.failed = 0
@@ -41,6 +44,7 @@ class _Recorder:
             self.total = self.failed = 0
             self.failure = ""
 
+    @Slot(int, str, bool, float, str)
     def case(self, index, name, ok, duration, detail):
         with self._lock:
             self.total += 1
@@ -52,10 +56,12 @@ class _Recorder:
         with self._lock:
             return {"total": self.total, "failed": self.failed, "last_failure": self.failure}
 
+    @Slot(str)
     def log(self, line: str) -> None:
         with self._lock:
             self._lines.append(str(line))
 
+    @Slot(bool, str)
     def done(self, ok: bool, message: str) -> None:
         with self._lock:
             self.finished = (bool(ok), str(message))
@@ -70,10 +76,12 @@ class _Recorder:
 
 def register(ctx: McpContext, add: Adder) -> None:
     service = script_service()
-    recorder = _Recorder()
-    service.log.connect(recorder.log)
-    service.case.connect(recorder.case)
-    service.done.connect(recorder.done)
+    # Only append to locked Python data here. A completed host thread must include
+    # its final test results even when the GUI event queue is backed up.
+    recorder = _Recorder(ctx.window)
+    service.log.connect(recorder.log, Qt.ConnectionType.DirectConnection)
+    service.case.connect(recorder.case, Qt.ConnectionType.DirectConnection)
+    service.done.connect(recorder.done, Qt.ConnectionType.DirectConnection)
 
     def load(args: dict[str, Any]) -> tuple[str, str]:
         """``(label, source)`` from ``name`` or ``source``."""
@@ -212,8 +220,6 @@ def register(ctx: McpContext, add: Adder) -> None:
         if timed_out:
             service.stop()
             service.host.wait(3.0)
-        # Signals may be delivered through the GUI event loop; let them arrive.
-        ctx.wait(lambda: recorder.finished is not None, 2.0, 0.05)
         output, truncated = recorder.output()
         ok, message = recorder.finished or (False, "still running")
         out: dict[str, Any] = {
