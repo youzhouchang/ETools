@@ -251,6 +251,13 @@ class ProgramController:
         _waited: int = 0,
     ) -> None:
         """Connect on a worker. ``on_done(ok, message)`` fires on the GUI thread."""
+        bound = self.host.probe_panel.bound_uid
+        if bound and probe.unique_id != bound:
+            message = tr("usb.changed")
+            self._log(message, True)
+            if on_done:
+                on_done(False, message)
+            return
         if _waited == 0:
             self._log(
                 tr(
@@ -323,7 +330,15 @@ class ProgramController:
             self._set_status(tr("status.failed"), "err")
             finish(False, msg)
 
-        if not self._run_async(lambda: self.host.service.connect(probe, target), on_ok, on_err):
+        def connect():
+            if bound:
+                probes = self.host.service.scan_probes()
+                matches = [p for p in probes if bound.lower() in p.unique_id.lower()]
+                if len(matches) != 1 or matches[0].unique_id != bound:
+                    raise RuntimeError(tr("usb.changed"))
+            return self.host.service.connect(probe, target)
+
+        if not self._run_async(connect, on_ok, on_err):
             self._log(tr("log.connect_busy"), True)
             on_err(tr("log.connect_busy"))
 

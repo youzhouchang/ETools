@@ -112,9 +112,9 @@ def test_styler_applies_font_sheet_and_resets(qapp):
 
 def test_reset_restores_theme_font_under_a_global_stylesheet(qapp):
     """Regression: reset must not pin the pre-polish font over the theme's font."""
-    from etools.ui.styles import build_stylesheet
+    from etools.ui.styles import apply_stylesheet, build_stylesheet
 
-    qapp.setStyleSheet(build_stylesheet("dark"))
+    apply_stylesheet(qapp, build_stylesheet("dark"))
     try:
         view = _view()
         styler = TextStyler(view)
@@ -132,7 +132,7 @@ def test_reset_restores_theme_font_under_a_global_stylesheet(qapp):
         assert view.font().pixelSize() == untouched.font().pixelSize()
         assert view.fontMetrics().height() == untouched.fontMetrics().height()
     finally:
-        qapp.setStyleSheet("")
+        apply_stylesheet(qapp, "")
 
 
 def test_styler_keeps_owner_base_sheet_under_custom_style(qapp):
@@ -336,17 +336,101 @@ def test_traffic_view_style_saved_under_its_page_scope(qapp):
 
 
 def test_traffic_view_eye_care_and_custom_style_coexist(qapp):
+    from etools.ui.styles import CONSOLES, build_stylesheet
     from etools.ui.widgets.traffic_view import TrafficView
 
     view = TrafficView()
-    view._apply_eye_care(True)
-    assert "#CCE8CF" in view.view.styleSheet()
-    view.styler.set_style(TextStyle(bg="#202020"))
-    sheet = view.view.styleSheet()
-    assert "#CCE8CF" in sheet and sheet.index("#CCE8CF") < sheet.index("#202020")
-    view._apply_eye_care(False)
-    assert "#CCE8CF" not in view.view.styleSheet()
-    assert "#202020" in view.view.styleSheet()  # the custom background is not lost
+    view.show()
+    try:
+        view._apply_eye_care(True)
+        for name in ("light", "dark"):
+            view.setStyleSheet(build_stylesheet(name))
+            qapp.processEvents()
+            assert view.view.palette().base().color() == QColor(CONSOLES[name].soft)
+        view.styler.set_style(TextStyle(bg="#202020"))
+        assert view.view.palette().base().color() == QColor("#202020")
+        view._apply_eye_care(False)
+        assert view.view.palette().base().color() == QColor("#202020")
+        view.styler.reset()
+        assert view.view.palette().base().color() == QColor(CONSOLES["dark"].base)
+    finally:
+        view.shutdown()
+        view.close()
+
+
+def test_traffic_direction_colors_preserve_payload_and_follow_theme(qapp):
+    from etools.ui.styles import CONSOLES, build_stylesheet
+    from etools.ui.widgets.send_edit import SendEdit
+    from etools.ui.widgets.traffic_view import TrafficView
+
+    view = TrafficView()
+    view.show()
+    send = SendEdit()
+    send.show()
+    try:
+        view._apply_eye_care(False)
+        view.append_rx(b"payload TX\n", "peer")
+        view.append_tx(b"hello\n", "peer")
+        view._flush()
+        plain = view.to_plain_text()
+        for name in ("dark", "light"):
+            send.setStyleSheet(build_stylesheet(name))
+            view.setStyleSheet(build_stylesheet(name))
+            qapp.processEvents()
+            colors = CONSOLES[name]
+            assert send.palette().base().color() == QColor(colors.input)
+            assert view.view.palette().text().color() == QColor(colors.ink)
+            assert view.view.palette().highlight().color() == QColor(colors.selection)
+            for row, tag in enumerate(("RX", "TX")):
+                block = view.view.document().findBlockByNumber(row)
+                formats = block.layout().formats()
+                start = block.text().index(tag)
+                assert any(
+                    f.start == start
+                    and f.length == 2
+                    and f.format.foreground().color() == QColor(getattr(colors, tag.lower()))
+                    for f in formats
+                )
+            assert view.to_plain_text() == plain
+            for n in (1, 4, 5):
+                send.setText("\n".join(["abc"] * n))
+                qapp.processEvents()
+                assert (send.verticalScrollBar().maximum() > 0) == (n > 4)
+        view.styler.set_style(TextStyle(fg="#18315F", bg="#FFFFFF"))
+        assert not view.view.document().firstBlock().layout().formats()
+        view.styler.reset()
+        qapp.processEvents()
+        assert view.view.document().firstBlock().layout().formats()
+        view.ts_check.setChecked(False)
+        assert not view.view.document().firstBlock().layout().formats()
+    finally:
+        send.close()
+        view.shutdown()
+        view.close()
+
+
+def test_default_console_contrast():
+    from etools.ui.styles import CONSOLES
+    from etools.ui.widgets.terminal_view import _ANSI_DARK, _ANSI_LIGHT
+
+    def luminance(value):
+        rgb = QColor(value).getRgbF()[:3]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        return sum(v * w for v, w in zip(linear, (0.2126, 0.7152, 0.0722), strict=True))
+
+    def check(ink, base):
+        lo, hi = sorted([luminance(ink), luminance(base)])
+        assert (hi + 0.05) / (lo + 0.05) >= 4.5, (ink, base)
+
+    for name, c in CONSOLES.items():
+        for base in (c.base, c.soft):
+            for ink in (c.ink, c.meta, c.rx, c.tx):
+                check(ink, base)
+        for ink in _ANSI_DARK if name == "dark" else _ANSI_LIGHT:
+            check(ink, c.base)
+        check(c.ink, c.input)
+        check(c.selected, c.selection)
+        check(c.matched, c.match)
 
 
 def test_traffic_view_still_renders_after_restyle(qapp):
@@ -384,3 +468,15 @@ def test_rtt_and_swo_channel_views_get_the_menu(qapp):
     swo = SwoPanel()
     swo._build_channel_tabs({0, 1})
     assert all(v.contextMenuPolicy().name == "CustomContextMenu" for v in swo._views.values())
+
+
+def test_apply_all_ignores_deleted_qt_views_with_live_python_references(qapp):
+    from PySide6.QtCore import QEvent
+
+    view = _view()
+    stale = TextStyler(view)
+    view.deleteLater()
+    qapp.sendPostedEvents(view, QEvent.Type.DeferredDelete)
+    assert stale not in TextStyler.live()
+    current = TextStyler(_view())
+    current.apply_to_all()

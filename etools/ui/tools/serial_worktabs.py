@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
 
 from etools.i18n import tr
 from etools.ui.widgets.terminal_view import TerminalView
-from etools.ui.widgets.traffic_view import decode_payload
 
 
 class SerialWorkTabsMixin:
@@ -40,9 +39,8 @@ class SerialWorkTabsMixin:
         terminal_bar.addWidget(self.terminal_break)
         terminal_bar.addWidget(self.terminal_clear)
         self.terminal_view = TerminalView(interactive=True)
-        self.terminal_view.remember("serial.terminal")
+        self.terminal_view.remember(self.tool_id + ".terminal")
         self.terminal_view.setPlaceholderText(tr("serial.terminal.placeholder"))
-        self.terminal_view.document().setMaximumBlockCount(10000)
         terminal_lay.addLayout(terminal_bar)
         terminal_lay.addWidget(self.terminal_view, 1)
         self.work_tabs.addTab(self.terminal_box, tr("serial.terminal"))
@@ -182,21 +180,21 @@ class SerialWorkTabsMixin:
             return
         self._script_timer.start(0)
 
-    def _terminal_write(self, text: str) -> None:
-        """Render serial stream without adding a newline per read chunk."""
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-        self.terminal_view.append_text(text)
+    def _terminal_write(self, data: bytes) -> None:
+        """Execute received bytes on the terminal screen."""
+        self.terminal_view.feed(data, encoding=self._encoding_name())
 
     def _terminal_send(self, data: bytes) -> None:
-        if not self._opened:
+        if not self._opened or self._transferring:
             return
-        try:
-            self._link.write(data)
-            self.traffic.append_tx(data)
-            if self.local_echo.isChecked():
-                self._terminal_write(decode_payload(data, self._encoding_name()))
-        except Exception as exc:  # noqa: BLE001
-            self.traffic.append_status(tr("serial.err", err=str(exc)))
+        self.enqueue_write(data, echo=self.local_echo.isChecked())
+
+    def _terminal_reply(self, data: bytes) -> None:
+        """Answer a host query (cursor position, device attributes) without echoing it."""
+        # Binary traffic on the monitor may coincidentally contain a VT query.
+        if not self._opened or self._transferring or not self.terminal_view.isVisible():
+            return
+        self.lua_write(data)
 
     def _send_break(self) -> None:
         try:

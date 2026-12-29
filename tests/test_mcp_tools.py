@@ -52,12 +52,12 @@ def win(_window):
     yield _window
 
 
-def call(win, name: str, args: dict | None = None, *, timeout: float = 20.0) -> dict:
+def call(win, name: str, args: dict | None = None, *, timeout: float = 20.0, protocol=None) -> dict:
     """Invoke a tool the way the HTTP server does: from a worker thread.
 
     The GUI thread keeps pumping events so ``McpContext.gui`` can run.
     """
-    proto = win.mcp_service._protocol
+    proto = protocol or win.mcp_service._protocol
     box: dict = {}
 
     def work() -> None:
@@ -504,6 +504,9 @@ def test_new_tools_are_registered_with_the_right_access_tier(win):
         "probe_write_peripheral",
         "rtt_start",
         "swo_start",
+        "modbus_read",
+        "canopen_sdo_read",
+        "job_cancel",
         "modbus_write",
         "canopen_sdo_write",
         "script_run",
@@ -520,8 +523,6 @@ def test_new_tools_are_registered_with_the_right_access_tier(win):
         "probe_symbolize",
         "probe_rtos_threads",
         "probe_diagnose_fault",
-        "modbus_read",
-        "canopen_sdo_read",
         "can_decode",
         "get_errors",
         "get_tasks",
@@ -583,6 +584,8 @@ def test_large_reads_are_saved_to_a_file_and_can_run_as_a_job(win, probe):
     assert status["state"] == "done" and status["result"]["size"] == 20_000
     assert any(j["job_id"] == job_id for j in data(call(win, "job_list"))["jobs"])
     assert call(win, "job_status", {"job_id": "nope"})["isError"]
+    assert call(win, "job_cancel", {"job_id": job_id})["isError"]
+    win.mcp_page.allow_control.setChecked(True)
     cancelled = data(call(win, "job_cancel", {"job_id": job_id}))
     assert cancelled["job_id"] == job_id
 
@@ -831,9 +834,13 @@ def test_connection_diagnosis_flags_serial_lines(win):
     assert any(f["code"] == "no_probe" for f in out["findings"])
 
 
+def _serial_reply(page, delay_ms: int, payload: bytes):
+    # Driver writes now run on a Python worker without a Qt event dispatcher.
+    threading.Timer(delay_ms / 1000, page._relay.received.emit, args=(payload,)).start()
+
+
 def test_serial_transact_returns_the_reply(win, monkeypatch):
     page = win.serial_page
-    view = page.traffic
     closed = call(win, "serial_transact", {"data": "AT"})
     assert closed["isError"]
     win.mcp_page.allow_control.setChecked(True)
@@ -841,14 +848,13 @@ def test_serial_transact_returns_the_reply(win, monkeypatch):
 
     sent: list[bytes] = []
 
-    def fake_write(raw: bytes) -> bool:
+    def fake_write(raw: bytes, *, epoch: int) -> None:
         sent.append(raw)
-        QTimer.singleShot(20, lambda: view.append_rx(b"+CSQ: 21\r\n"))
-        QTimer.singleShot(60, lambda: view.append_rx(b"OK\r\n"))
-        return True
+        _serial_reply(page, 20, b"+CSQ: 21\r\n")
+        _serial_reply(page, 60, b"OK\r\n")
 
     monkeypatch.setattr(page, "_opened", True)
-    monkeypatch.setattr(page, "lua_write", fake_write)
+    monkeypatch.setattr(page._link, "write", fake_write)
     out = data(
         call(win, "serial_transact", {"data": "AT+CSQ", "line_ending": "crlf", "until": "OK"})
     )
@@ -862,34 +868,32 @@ def test_modbus_read_decodes_the_reply(win, monkeypatch):
     from etools.core import modbus
 
     page = win.serial_page
-    view = page.traffic
     win.mcp_page.allow_control.setChecked(True)
     requests: list[bytes] = []
 
-    def fake_write(raw: bytes) -> bool:
+    def fake_write(raw: bytes, *, epoch: int) -> None:
         requests.append(raw)
         reply = modbus.frame_rtu(1, bytes([0x03, 0x04, 0x3F, 0x80, 0x00, 0x00]))
-        QTimer.singleShot(20, lambda: view.append_rx(reply[:3]))
-        QTimer.singleShot(50, lambda: view.append_rx(reply[3:]))
-        return True
+        _serial_reply(page, 20, reply[:3])
+        _serial_reply(page, 50, reply[3:])
 
     monkeypatch.setattr(page, "_opened", True)
-    monkeypatch.setattr(page, "lua_write", fake_write)
+    monkeypatch.setattr(page._link, "write", fake_write)
     out = data(call(win, "modbus_read", {"address": 0, "count": 2, "decode": "f32"}))
     assert requests == [modbus.build_read_holding(1, 0, 2)]
     assert out["ok"] is True and out["values"] == [1.0] and out["registers"] == ["0x3F80", "0x0000"]
 
-    def fake_exception(raw: bytes) -> bool:
-        QTimer.singleShot(20, lambda: view.append_rx(modbus.frame_rtu(1, bytes([0x83, 0x02]))))
-        return True
+    def fake_exception(raw: bytes, *, epoch: int) -> None:
+        _serial_reply(page, 20, modbus.frame_rtu(1, bytes([0x83, 0x02])))
 
-    monkeypatch.setattr(page, "lua_write", fake_exception)
+    monkeypatch.setattr(page._link, "write", fake_exception)
     failed = data(call(win, "modbus_read", {"address": 9999, "count": 1}))
     assert failed["ok"] is False and "illegal data address" in failed["error"]
     assert call(win, "modbus_read", {"address": 0, "count": 500})["isError"]
 
 
 def test_canopen_sdo_reads_expedited_and_segmented_objects(win, monkeypatch):
+    win.mcp_page.allow_control.setChecked(True)
     page = win.can_page
     view = page.traffic
 
@@ -1175,3 +1179,301 @@ def test_extra_folders_extend_what_agents_may_read(win, tmp_path):
         assert str(extra.resolve()) in data(call(win, "get_file_roots"))["readable_trees"]
     finally:
         win.mcp_page.dirs_edit.setPlainText("")
+
+
+def test_mcp_config_token_preview(win, monkeypatch):
+    page = win.mcp_page
+    token = win.mcp_service.token
+    copied = []
+    monkeypatch.setattr(page, "_copy", copied.append)
+    page.client_combo.setCurrentIndex(page.client_combo.findData("cursor"))
+    assert token and token not in page.snippet.toPlainText()
+    page._copy_snippet()
+    assert token in copied[-1]
+    page._toggle_token_visible()
+    assert token in page.snippet.toPlainText()
+    page._toggle_token_visible()
+    page.client_combo.setCurrentIndex(page.client_combo.findData("codex"))
+    page._copy_snippet()
+    assert "ETOOLS_MCP_TOKEN" in copied[-1] and token not in copied[-1]
+
+
+def test_read_timeline_and_dashboard(win):
+    timeline = win.activity.timeline
+    mark = data(call(win, "get_overview"))["timeline_seq"]
+    timeline.add("serial", "RX", "demo", b"x" * 180)
+    timeline.add("can", "TX", "123", b"y")
+    first = data(call(win, "timeline_read", {"after_seq": mark, "limit": 1}))
+    assert first["has_more"] and first["events"][0]["truncated"]
+    last = data(call(win, "timeline_read", {"after_seq": first["next_seq"]}))
+    assert last["events"][0]["hex"] == "79" and not last["has_more"]
+    assert "cards" in data(call(win, "dashboard_read"))
+
+
+def test_queue_timeout_does_not_run_delayed_write():
+    from etools.ui.tools.script_bridges import _QueueBridge
+
+    pump = _QueueBridge()
+    pump._armed = True
+    sent = []
+    with pytest.raises(TimeoutError):
+        pump.submit(lambda: sent.append(1), 0)
+    pump._drain()
+    assert not sent
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="needs a POSIX pty")
+def test_mcp_second_serial(win):
+    import tty
+
+    master, slave = os.openpty()
+    tty.setraw(slave)
+    args = {"source": "serial2", "port": os.ttyname(slave)}
+    try:
+        assert call(win, "serial_open", args)["isError"]
+        assert "serial2" not in win.activity.pages
+        win.mcp_page.allow_control.setChecked(True)
+        assert data(call(win, "serial_open", args))["open"]
+        overview = data(call(win, "get_overview"))
+        assert overview["permissions"]["control"]
+        assert overview["links"]["serial2"]["open"] and not overview["links"]["serial"]["open"]
+        QTimer.singleShot(150, lambda: os.write(master, b"OK"))
+        result = data(
+            call(win, "serial_transact", {"source": "serial2", "data": "AT", "until": "OK"})
+        )
+        assert result["rx_text"] == "OK"
+        assert data(call(win, "traffic_read", {"source": "serial2"}))["count"] >= 2
+        assert data(call(win, "serial_close", {"source": "serial2"}))["was_open"]
+    finally:
+        if "serial2" in win.activity.pages:
+            page = win.activity.pages["serial2"]
+            page._link.close()
+            win.fleet.remove(win.fleet.tabs.indexOf(page))
+        os.close(master)
+        os.close(slave)
+
+
+def test_large_traffic_pages_preserve_binary_and_cursor(win):
+    buf = win.mcp_service.context.buffer("rtt")
+    args = {"source": "rtt", "format": "records", "after_seq": buf.last_seq}
+    payload = bytes(range(256)) * 350
+    seq = buf.add("rx", payload)
+    actual = bytearray()
+    for _ in range(32):
+        page = call(win, "traffic_read", args)["structuredContent"]
+        actual.extend(bytes.fromhex(page["records"][0]["hex"]))
+        if not page["has_more"]:
+            assert page["next_seq"] == seq
+            break
+        args = page["continue_with"]
+    assert actual == payload
+
+
+def test_same_link_mcp_writes_are_exclusive(win, monkeypatch):
+    win.mcp_page.allow_control.setChecked(True)
+    entered = threading.Event()
+    release = threading.Event()
+    writes = []
+
+    def write(page, raw):
+        writes.append(raw)
+        entered.set()
+        release.wait(3)
+        return 1
+
+    monkeypatch.setattr(win.mcp_service.context, "serial_write", write)
+    tool = win.mcp_service.registry.get("serial_send")
+    worker = threading.Thread(target=tool.handler, args=({"data": "one"},))
+    worker.start()
+    try:
+        assert entered.wait(1)
+        reply = call(win, "serial_send", {"data": "two"})
+        assert reply["isError"] and "busy" in data(reply)
+        assert writes == [b"one"]
+    finally:
+        release.set()
+        worker.join(3)
+
+
+@pytest.fixture
+def mcp_schema(win):
+    root = win.mcp_service.context.path_policy().out_dir
+    root.mkdir(exist_ok=True)
+    schema = root / "sample.proto"
+    schema.write_text("""syntax="proto3";package detex.light.v1;
+    message Request {uint32 seq=1; enum Mode {OFF=0; ON=1;} Mode mode=2;}
+    message Reply {uint32 seq=1;int32 error=2;}
+    message DeviceMessage {Reply response=1;}""")
+    return {"schema": str(schema), "message": "detex.light.v1.Request", "framing": "detex"}
+
+
+def test_mcp_lab_tools(win, mcp_schema):
+    params = mcp_schema
+    fields = {"seq": 3, "mode": "ON"}
+    info = data(call(win, "protobuf_schema", {k: params[k] for k in ("schema", "message")}))
+    assert info["fields"][1]["enum"]["ON"] == 1
+    encoded = data(call(win, "protobuf_encode", {**params, "fields": fields}))
+    assert data(call(win, "protobuf_decode", {**params, "hex": encoded["hex"]}))["fields"] == fields
+    assert call(win, "protobuf_decode", {**params, "hex": encoded["hex"][:-2] + "ff"})["isError"]
+    assert call(win, "protobuf_schema", {"schema": "/outside/proto.proto"})["isError"]
+    assert call(win, "capture_record", {"action": "start"})["isError"]
+    win.mcp_page.allow_control.setChecked(True)
+    assert data(call(win, "capture_record", {"action": "start"}))["recording"]
+    from etools.core.proto_codec import wrap_detex
+
+    timeline = win.activity.timeline
+    timeline.add("serial", "TX", "dev-test", bytes.fromhex(encoded["hex"]))
+    timeline.add("can", "RX", "123", b"abc")
+    timeline.add("serial", "RX", "dev-test", wrap_detex(b"\x0a\x02\x08\x03"))
+    end = data(call(win, "capture_record", {"action": "stop"}))
+    assert end["events"] == 3
+    replay = data(
+        call(win, "capture_replay", {"path": end["path"], "limit": 1, "schema": params["schema"]})
+    )
+    assert replay["whole_capture"]["ports"]["dev-test"]["matched"] == 1
+    assert replay["has_more"]
+    page = data(call(win, "capture_replay", {"path": end["path"], "after_seq": replay["next_seq"]}))
+    assert page["events"][0]["source"] == "can"
+    live = data(call(win, "transactions_read", {"schema": params["schema"], "peer": "dev-test"}))
+    assert live["ports"]["dev-test"]["matched"] == 1
+    assert "transactions" in data(call(win, "debug_workflow", {"template": "stability"}))
+    assert call(win, "debug_workflow", {"template": "firmware_verify"})["isError"]
+
+
+def test_lua_plan(win):
+    pytest.importorskip("lupa")
+    cases = [{"source": "print('ok')", "expect": "ok"}, {"source": "print('no')", "expect": "yes"}]
+    assert call(win, "test_plan", {"cases": cases})["isError"]
+    win.mcp_page.allow_control.setChecked(True)
+    assert call(win, "test_plan", {"cases": [{"source": "print(1)", "allow_flash": True}]})[
+        "isError"
+    ]
+    plan = data(call(win, "test_plan", {"cases": cases, "repeat": 2}))
+    for _ in range(100):
+        job = data(call(win, "job_status", {"job_id": plan["job_id"]}))
+        if job["state"] != "running":
+            break
+    assert job["state"] == "done", job
+    assert job["result"]["failed"] == job["result"]["passed"] == 2
+    assert job["result"]["p95_run_ms"] > 0
+    saved = {
+        "name": "plan_checks",
+        "source": "etools.test.case('sensor',function() return false end)",
+        "overwrite": True,
+    }
+    assert not call(win, "script_save", saved)["isError"]
+    plan = data(
+        call(win, "test_plan", {"cases": [{"name": saved["name"]}], "repeat": 4, "fail_fast": True})
+    )
+    for _ in range(100):
+        job = data(call(win, "job_status", {"job_id": plan["job_id"]}))
+        if job["state"] != "running":
+            break
+    assert job["result"]["checks"] == {"total": 1, "failed": 1}
+    assert job["result"]["skipped"] == 3
+
+
+def test_scoped_http(win):
+    import urllib.error
+    import urllib.request
+
+    svc = win.mcp_service
+    svc._server.start(0, svc.token)
+    agent = svc.sessions.issue("watch", "monitor", "", "", svc)
+
+    def request(method, params):
+        req = urllib.request.Request(
+            svc.url,
+            data=json.dumps(
+                {"jsonrpc": "2.0", "method": method, "id": 2, "params": params}
+            ).encode(),
+            headers={"Authorization": "Bearer " + agent.token, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as res:
+            return json.load(res)
+
+    try:
+        names = {t["name"] for t in request("tools/list", {})["result"]["tools"]}
+        assert "timeline_read" in names and "script_run" not in names
+        assert "error" in request(
+            "tools/call", {"name": "serial_send", "arguments": {"data": "abc"}}
+        )
+        svc.sessions.revoke(agent.name)
+        with pytest.raises(urllib.error.HTTPError) as err:
+            request("tools/list", {})
+        assert err.value.code == 401
+    finally:
+        svc.stop()
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="needs a POSIX pty")
+def test_scoped_protobuf_serial(win, mcp_schema):
+    import tty
+
+    from etools.core.proto_codec import wrap_detex
+
+    master, slave = os.openpty()
+    tty.setraw(slave)
+    svc = win.mcp_service
+    win.mcp_page.allow_control.setChecked(True)
+    port = os.ttyname(slave)
+    try:
+        assert data(call(win, "serial_open", {"port": port}))["open"]
+        agent = svc.sessions.issue("board", "serial", "serial", port, svc)
+        assert call(win, "serial_send", {"data": "blocked"})["isError"]
+        assert call(win, "script_run", {"source": "print(1)"})["isError"]
+        args = {**mcp_schema, "fields": {"seq": 3}, "reply": "detex.light.v1.DeviceMessage"}
+        QTimer.singleShot(
+            180,
+            lambda: os.write(
+                master, wrap_detex(b"\x0a\x02\x08\x02") + wrap_detex(b"\x0a\x02\x08\x03")
+            ),
+        )
+        result = data(call(win, "protobuf_transact", args, protocol=agent.protocol))
+        assert result["ok"] and result["fields"]["response"]["seq"] == 3
+        assert call(
+            win, "serial_send", {"source": "serial2", "data": "x"}, protocol=agent.protocol
+        )["isError"]
+        assert win.serial_page.mcp_close()
+        assert svc.sessions.resolve(agent.token) is None
+        assert data(call(win, "serial_open", {"port": port}))["open"]
+        assert call(win, "serial_send", {"data": "not sent"}, protocol=agent.protocol)["isError"]
+    finally:
+        svc.sessions.revoke()
+        win.serial_page._link.close()
+        os.close(master)
+        os.close(slave)
+
+
+def test_mcp_agent_selector(win, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    page = win.mcp_page
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("observer", True))
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a: (a[3][0], True))
+    page.add_agent.click()
+    agent = win.mcp_service.sessions.agents["observer"]
+    assert page._token_text() == agent.token
+    assert (
+        page.tools_table.rowCount() == len(agent.protocol.registry) < len(win.mcp_service.registry)
+    )
+    assert agent.token not in page.snippet.toPlainText()
+    page.revoke_agent.click()
+    assert win.mcp_service.sessions.resolve(agent.token) is None
+    assert page._token_text() == win.mcp_service.token
+
+
+def test_plan_cancellation_releases_links(win):
+    pytest.importorskip("lupa")
+    win.mcp_page.allow_control.setChecked(True)
+    args = {"cases": [{"source": "while true do end"}], "repeat": 2}
+    job = data(call(win, "test_plan", args))
+    key = {"job_id": job["job_id"]}
+    assert call(win, "serial_send", {"data": "blocked"})["isError"]
+    data(call(win, "job_cancel", key))
+    for _ in range(150):
+        state = data(call(win, "job_status", key))["state"]
+        if state != "running":
+            break
+    assert state == "cancelled"
+    assert not win.mcp_service.sessions.busy

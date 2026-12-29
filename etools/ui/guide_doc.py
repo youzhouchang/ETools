@@ -17,6 +17,8 @@ def guide_candidates() -> list[Path]:
     # etools/ui/guide_doc.py -> repository root is parents[2].
     found.append(Path(__file__).resolve().parents[2] / "docs" / _GUIDE_NAME)
     found.append(Path(sys.executable).resolve().parent / "docs" / _GUIDE_NAME)
+    for root in (Path(sys.prefix), Path(__file__).resolve().parents[2]):
+        found.append(root / "share" / "etools" / "docs" / _GUIDE_NAME)
     return found
 
 

@@ -1,0 +1,7 @@
+syntax = "proto3";
+package bench;
+
+message Reading {
+  uint32 rpm = 1;
+  string id = 2;
+}

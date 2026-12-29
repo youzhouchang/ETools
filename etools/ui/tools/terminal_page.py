@@ -27,7 +27,8 @@ from etools.ui.password_memory import PasswordMemory
 from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
-from etools.ui.tools.base import ToolPage
+from etools.ui.tools.base import LinkToolPage
+from etools.ui.tools.link_controller import LinkState
 from etools.ui.tools.sftp_panel import SftpPanel
 from etools.ui.widgets.ip_edit import IPv4Edit
 from etools.ui.widgets.terminal_view import TerminalView
@@ -44,7 +45,7 @@ _QUICK_COMMANDS = [
 ]
 
 
-class TerminalPage(ToolPage):
+class TerminalPage(LinkToolPage):
     tool_id = "terminal"
     tool_title_key = "tool.terminal"
 
@@ -142,6 +143,8 @@ class TerminalPage(ToolPage):
         self.term.setObjectName("logView")
         self.term.remember("terminal.ssh")
         self.term.send_bytes.connect(self._on_shell_bytes)
+        self.term.reply_bytes.connect(self._on_shell_bytes)
+        self.term.size_changed.connect(self._on_term_resized)
         self.term.viewport().installEventFilter(self)
         self.term.document().setMaximumBlockCount(10000)
         term_lay.addWidget(self.term, 3)
@@ -630,6 +633,7 @@ class TerminalPage(ToolPage):
                 self._log(tr("term.shell_fail"))
 
         def fail(msg: str) -> None:
+            self.link.transition(LinkState.FAILED, msg)
             self.conn_btn.setEnabled(True)
             self._log(tr("term.err", err=msg))
 
@@ -641,6 +645,7 @@ class TerminalPage(ToolPage):
             accept_new = False
             if status == "missing":
                 if not self._confirm_host_key(host, port, fingerprint or "?"):
+                    self._opened = False
                     self.conn_btn.setEnabled(True)
                     return
                 accept_new = True
@@ -664,6 +669,7 @@ class TerminalPage(ToolPage):
 
             self._runner.start(work, ok, fail)
 
+        self.link.transition(LinkState.OPENING)
         self._log(tr("connection.connecting"))
         self._runner.start(lambda: inspect_host_key(host, port), inspected, fail)
 
@@ -679,18 +685,19 @@ class TerminalPage(ToolPage):
         self.term._interactive = False
         self.term.setReadOnly(True)
 
-    def _sync_pty_size(self) -> None:
+    def _on_term_resized(self, cols: int, rows: int) -> None:
         if not self._ssh.shell_open:
             return
-        metrics = self.term.fontMetrics()
-        width = max(1, metrics.horizontalAdvance("M"))
-        height = max(1, metrics.lineSpacing())
-        cols = max(20, self.term.viewport().width() // width)
-        rows = max(8, self.term.viewport().height() // height)
         try:
             self._ssh.shell_resize(cols, rows)
         except Exception:
             pass
+
+    def _sync_pty_size(self) -> None:
+        if not self._ssh.shell_open:
+            return
+        cols, rows = self.term.fit()
+        self._on_term_resized(cols, rows)
 
     def _poll_shell(self) -> None:
         try:
@@ -698,7 +705,7 @@ class TerminalPage(ToolPage):
         except Exception as exc:  # noqa: BLE001
             self._stop_shell()
             self._ssh.close()
-            self._opened = False
+            self.link.transition(LinkState.FAILED, str(exc))
             self.notify_state()
             self._set_ready(False)
             self.conn_btn.setText(tr("term.connect"))
@@ -711,7 +718,7 @@ class TerminalPage(ToolPage):
         self._shell_rx.extend(data)
         if len(self._shell_rx) > 65536:
             del self._shell_rx[:-65536]
-        self.term.append_text(data.decode("utf-8", errors="replace"))
+        self.term.feed(data)
 
     def _on_shell_bytes(self, data: bytes) -> None:
         if not self._ssh.shell_open:

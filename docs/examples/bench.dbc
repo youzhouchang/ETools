@@ -1,0 +1,7 @@
+VERSION "ETools bench"
+NS_ :
+BS_:
+BU_: Motor Host
+
+BO_ 291 Power: 2 Motor
+ SG_ BusVoltage : 0|16@1+ (0.01,0) [0|60] "V" Host

@@ -209,7 +209,12 @@ class LuaHost:
         host = lua.eval("{}")
         self._install_app(lua, host)
         self._install_util(lua, host)
+        self._install_protobuf(lua, host)
         self._install_serial(lua, host)
+        for key in tuple(self._bridges):
+            if key.startswith("serial") and key[6:].isdigit():
+                self._install_serial(lua, host, key)
+        self._install_tests(lua, host)
         self._install_net(lua, host)
         self._install_term(lua, host)
         self._install_can(lua, host)
@@ -275,6 +280,37 @@ class LuaHost:
         app["stopped"] = lambda: self._stop_flag.is_set()
         host["app"] = app
 
+    def _install_protobuf(self, lua, host):
+        from etools.core.proto_codec import (
+            decode,
+            flatten,
+            message_class,
+            protobuf,
+            unwrap_detex,
+            wrap_detex,
+        )
+
+        # Only the schema selected by the operator is available to scripts.
+        path = getattr(self, "protobuf_schema", "")
+        api = lua.eval("{}")
+
+        def encode(name, text):
+            return protobuf(path, name, text.encode(), encode=True).hex(" ").upper()
+
+        def unpack(name, hex_text):
+            return protobuf(path, name, bytes.fromhex(hex_text), encode=False).decode()
+
+        def fields(name, hex_text):
+            msg = decode(message_class(path, name), bytes.fromhex(hex_text))
+            return _to_lua(lua, flatten(msg))
+
+        api["encode"] = encode
+        api["decode"] = unpack
+        api["fields"] = fields
+        api["detex_wrap"] = lambda text: wrap_detex(bytes.fromhex(text)).hex(" ").upper()
+        api["detex_unwrap"] = lambda text: unwrap_detex(bytes.fromhex(text)).hex(" ").upper()
+        host["protobuf"] = api
+
     def _install_util(self, lua, host) -> None:
         def hex_of(data) -> str:
             raw = self._to_bytes(data)
@@ -314,20 +350,54 @@ class LuaHost:
             raise LuaError(f"{name}.{method} is not available")
         return fn(*args)
 
-    def _install_serial(self, lua, host) -> None:
+    def _install_tests(self, lua, host):
+        from lupa import lua_type
+
+        total = passed = 0
+        api = lua.eval("{}")
+
+        def case(name, fn):
+            nonlocal total, passed
+            self._check_stop()
+            if lua_type(fn) != "function":
+                raise LuaError("case needs a Lua function")
+            if total >= 10000:
+                raise LuaError("Case limit reached")
+            start = time.monotonic()
+            ok = True
+            try:
+                result = fn()
+                ok = result is not False
+                detail = "" if result is None else str(result)
+            except Exception as exc:
+                ok = False
+                detail = str(exc)
+            self._check_stop()
+            total += 1
+            passed += int(ok)
+            hook = getattr(self, "case_hook", None)
+            if hook:
+                hook(total, str(name)[:160], ok, (time.monotonic() - start) * 1000, detail[:512])
+            return ok
+
+        api["case"] = case
+        api["summary"] = lambda: _to_lua(
+            lua, dict(total=total, passed=passed, failed=total - passed)
+        )
+        host["test"] = api
+
+    def _install_serial(self, lua, host, key="serial") -> None:
         serial = lua.eval("{}")
-        serial["send"] = lambda text: self._bridge_call("serial", "send", str(text))
-        serial["send_hex"] = lambda text: self._bridge_call(
-            "serial", "send_hex", str(text)
-        )
-        serial["write"] = lambda raw: self._bridge_call("serial", "write", self._to_bytes(raw))
-        serial["recv"] = lambda n=4096: self._bridge_call("serial", "recv", int(n))
+        serial["send"] = lambda text: self._bridge_call(key, "send", str(text))
+        serial["send_hex"] = lambda text: self._bridge_call(key, "send_hex", str(text))
+        serial["write"] = lambda raw: self._bridge_call(key, "write", self._to_bytes(raw))
+        serial["recv"] = lambda n=4096: self._bridge_call(key, "recv", int(n))
         serial["expect"] = lambda needle, timeout=2000: self._bridge_call(
-            "serial", "expect", str(needle), int(timeout)
+            key, "expect", str(needle), int(timeout)
         )
-        serial["opened"] = lambda: self._flag("serial", "opened")
-        serial["plot"] = lambda frame: self._bridge_call("serial", "plot", *self._plot_args(frame))
-        host["serial"] = serial
+        serial["opened"] = lambda: self._flag(key, "opened")
+        serial["plot"] = lambda frame: self._bridge_call(key, "plot", *self._plot_args(frame))
+        host[key] = serial
 
     def _install_net(self, lua, host) -> None:
         net = lua.eval("{}")
@@ -390,6 +460,7 @@ class LuaHost:
             flash["connected"] = lambda: bool(
                 self._bridges.get("flash") and self._bridge_call("flash", "connected")
             )
+
             def _denied(*_args, **_kwargs):
                 raise RuntimeError(
                     "flash writes are disabled in this run (script_run needs allow_flash)"

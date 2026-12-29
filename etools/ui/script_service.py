@@ -12,11 +12,13 @@ class ScriptService(QObject):
     """One Lua host so any tool page can run saved scripts."""
 
     log = Signal(str)
+    case = Signal(int, str, bool, float, str)
     done = Signal(bool, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.host = LuaHost()
+        self.host.case_hook = self.case.emit
         self.host.set_log_hook(self.log.emit)
         self.host.set_done_hook(self.done.emit)
 

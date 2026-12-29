@@ -1,6 +1,11 @@
 """UI strings for the serial tool."""
 
 ZH = {
+    "serial.invalid_baud": "请输入有效的正整数波特率",
+    "serial.no_device": "未发现串口，请连接设备",
+    "serial.ready": "待连接 · {port}",
+    "serial.wait_port": "等待重连 · {port}",
+    "serial.missing": "{port}（离线）",
     "serial.port_ok": "可用",
     "serial.port_busy": "占用",
     "serial.port_error": "异常",
@@ -60,7 +65,7 @@ ZH = {
     "serial.port_lost": "串口已拔出，连接关闭",
     "serial.open_no_port": "请先选择串口",
     "serial.auto_reconnect": "自动重连",
-    "serial.auto_reconnect_tip": "端口丢失或异常断开后，按退避间隔尝试重新打开",
+    "serial.auto_reconnect_tip": "USB 设备仅在身份唯一匹配时重连。断线后需手动恢复定时发送。",
     "serial.reconnect_pending": "将尝试自动重连…",
     "serial.reconnect_try": "正在重连 {port}…",
     "serial.reconnect_ok": "已自动重连 {port}",
@@ -158,6 +163,11 @@ ZH = {
 }
 
 EN = {
+    "serial.invalid_baud": "Enter a positive integer baud rate",
+    "serial.no_device": "No ports found. Connect a device.",
+    "serial.ready": "Ready · {port}",
+    "serial.wait_port": "Reconnecting · {port}",
+    "serial.missing": "{port} (offline)",
     "serial.port_ok": "free",
     "serial.port_busy": "busy",
     "serial.port_error": "error",
@@ -217,7 +227,7 @@ EN = {
     "serial.port_lost": "Serial port vanished — connection closed",
     "serial.open_no_port": "Select a serial port first",
     "serial.auto_reconnect": "Auto reconnect",
-    "serial.auto_reconnect_tip": "After a port loss or link error, retry open with backoff",
+    "serial.auto_reconnect_tip": "USB reconnect needs a unique ID. Restart periodic TX manually.",
     "serial.reconnect_pending": "Will try to reconnect…",
     "serial.reconnect_try": "Reconnecting {port}…",
     "serial.reconnect_ok": "Reconnected {port}",

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import queue
-import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 
@@ -17,7 +17,7 @@ class _QueueBridge:
     """
 
     def __init__(self) -> None:
-        self._jobs: queue.Queue[tuple[Callable[[], Any], threading.Event, list]] = queue.Queue()
+        self._jobs: queue.Queue[tuple[Callable[[], Any], Future]] = queue.Queue()
         self._armed = False
 
     def install(self, qt_parent) -> None:
@@ -38,16 +38,15 @@ class _QueueBridge:
     def _drain(self) -> None:
         while True:
             try:
-                fn, event, box = self._jobs.get_nowait()
+                fn, future = self._jobs.get_nowait()
             except queue.Empty:
                 return
+            if not future.set_running_or_notify_cancel():
+                continue
             try:
-                box.append(fn())
-                box.append(None)
+                future.set_result(fn())
             except Exception as exc:  # noqa: BLE001
-                box.append(None)
-                box.append(exc)
-            event.set()
+                future.set_exception(exc)
 
     #: Beyond this many queued jobs, ``post`` waits so a fast script cannot flood the UI.
     POST_BACKLOG = 256
@@ -59,20 +58,19 @@ class _QueueBridge:
             return
         if not self._armed:
             raise RuntimeError("bridge not installed")
-        self._jobs.put((fn, threading.Event(), []))
+        self._jobs.put((fn, Future()))
 
     def submit(self, fn: Callable[[], Any], timeout: float = 30.0) -> Any:
         if not self._armed:
             raise RuntimeError("bridge not installed")
-        event = threading.Event()
-        box: list[Any] = []
-        self._jobs.put((fn, event, box))
-        if not event.wait(timeout):
-            raise TimeoutError("tool call timed out")
-        result, err = box[0], box[1]
-        if err is not None:
-            raise err
-        return result
+        future = Future()
+        self._jobs.put((fn, future))
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            # Never execute a queued write after the caller has given up.
+            future.cancel()
+            raise
 
 
 class SerialLuaBridge:

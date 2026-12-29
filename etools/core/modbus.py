@@ -101,16 +101,10 @@ def frame_rtu(slave: int, pdu: bytes) -> bytes:
     return append_checksum(bytes([slave & 0xFF]) + bytes(pdu), ALGO_CRC16_MODBUS)
 
 
-def frame_tcp(
-    unit_id: int, pdu: bytes, transaction_id: int = 1, protocol_id: int = 0
-) -> bytes:
+def frame_tcp(unit_id: int, pdu: bytes, transaction_id: int = 1, protocol_id: int = 0) -> bytes:
     """TCP: MBAP header + PDU (no CRC)."""
     payload = bytes([unit_id & 0xFF]) + bytes(pdu)
-    mbap = (
-        _u16(transaction_id)
-        + _u16(protocol_id)
-        + _u16(len(payload))
-    )
+    mbap = _u16(transaction_id) + _u16(protocol_id) + _u16(len(payload))
     return mbap + payload
 
 
@@ -320,3 +314,58 @@ EXCEPTION_NAMES = {
     10: "gateway path unavailable",
     11: "gateway target failed to respond",
 }
+
+
+def match_response(request: bytes, reply: bytes, mode: str) -> dict:
+    """Validate both wire integrity and the reply's relation to this request."""
+    unpack = {MODE_TCP: _unframe_tcp, MODE_ASCII: _unframe_ascii, MODE_RTU: _unframe_rtu}[mode]
+    if mode == MODE_TCP:
+        if request[:4] != reply[:4] or reply[2:4] != b"\0\0":
+            raise ValueError("MBAP transaction/protocol mismatch")
+        if len(reply) != response_length(reply, mode):
+            raise ValueError("MBAP length mismatch")
+    if mode == MODE_ASCII and not (reply.startswith(b":") and reply.endswith(b"\r\n")):
+        raise ValueError("ASCII frame delimiter mismatch")
+    unit, query = unpack(request)
+    sender, pdu = unpack(reply)
+    if unit != sender or not query or not pdu or pdu[0] & 0x7F != query[0]:
+        raise ValueError("Unexpected unit or function")
+    if pdu[0] & 0x80:
+        if len(pdu) != 2:
+            raise ValueError("Invalid exception length")
+    elif query[0] in _READ_FUNCS:
+        count = int.from_bytes(query[3:5], "big")
+        size = (count + 7) // 8 if query[0] in (1, 2) else count * 2
+        if len(pdu) != size + 2 or pdu[1] != size:
+            raise ValueError("Unexpected read byte count")
+    elif pdu != query[:5]:
+        raise ValueError("Write address, value or count mismatch")
+    return _parse_pdu(sender, pdu, {})
+
+
+class ReplyMatcher:
+    """Scan complete frames once, retaining partial data across capture batches."""
+
+    def __init__(self, request, mode):
+        self.request = request
+        self.mode = mode
+        self.offset = 0
+        self.response = None
+        self.frame = b""
+        self.error = ""
+
+    def __call__(self, data):
+        while self.offset < len(data):
+            remaining = data[self.offset : self.offset + 520]
+            size = response_length(remaining, self.mode)
+            if size is None or size > len(remaining):
+                return False
+            self.offset += size
+            try:
+                self.response = match_response(self.request, remaining[:size], self.mode)
+            except ValueError as exc:
+                self.error = str(exc)
+                continue
+            self.frame = remaining[:size]
+            return True
+        return False

@@ -24,6 +24,7 @@ from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
 from etools.ui.tools.base import LinkToolPage
+from etools.ui.tools.link_controller import LinkState
 from etools.ui.widgets.ip_edit import IPv4Edit
 from etools.ui.widgets.send_edit import SendEdit
 from etools.ui.widgets.traffic_view import ENCODINGS, TrafficView
@@ -323,7 +324,7 @@ class EthernetPage(LinkToolPage):
             except Exception as exc:  # noqa: BLE001
                 self.traffic.append_status(tr("net.err", err=str(exc)))
                 return
-            self.traffic.append_tx(frame)
+            self.traffic.append_tx(frame, peer=self._tx_peer())
 
         ModbusDialog(send, self, mode=modbus.MODE_TCP).exec()
 
@@ -375,7 +376,7 @@ class EthernetPage(LinkToolPage):
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("net.err", err=str(exc)))
             return False
-        self.traffic.append_tx(data)
+        self.traffic.append_tx(data, peer=self._tx_peer())
         return True
 
     def _reveal_plot(self) -> None:
@@ -549,11 +550,14 @@ class EthernetPage(LinkToolPage):
                 link.open_udp(host, port, local_port=local_port)
 
         self._connect_cancel = threading.Event()
+        self.link.transition(LinkState.OPENING)
         self.conn_btn.setText(tr("connection.cancel"))
         self._set_params_locked(True)
 
         def done(_result=None):
-            if self._connect_cancel.is_set():
+            if self._connect_cancel.is_set() or self.link.state == LinkState.FAILED:
+                if self._connect_cancel.is_set():
+                    self._opened = False
                 self._link.close()
                 self._connect_finished()
                 return
@@ -566,6 +570,10 @@ class EthernetPage(LinkToolPage):
             self.persist_prefs()
 
         def fail(message):
+            if self._connect_cancel.is_set():
+                self._opened = False
+            else:
+                self.link.transition(LinkState.FAILED, message)
             self._connect_finished()
             self.traffic.append_status(tr("net.err", err=message))
 
@@ -587,6 +595,11 @@ class EthernetPage(LinkToolPage):
         self.send_btn.setEnabled(enabled)
         for btn in self._preset_btns:
             btn.setEnabled(enabled)
+
+    def _tx_peer(self) -> str:
+        if self.proto.currentIndex() == _PROTO_SERVER:
+            return self._selected_peer() or tr("net.peer_all")
+        return f"{self.host.text().strip()}:{self.port.text().strip()}"
 
     def _selected_peer(self) -> str | None:
         data = self.peer_combo.currentData()
@@ -632,7 +645,7 @@ class EthernetPage(LinkToolPage):
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("net.err", err=str(exc)))
             return
-        self.traffic.append_tx(data, peer=self._selected_peer() or tr("net.peer_all"))
+        self.traffic.append_tx(data, peer=self._tx_peer())
         if text not in self._history:
             self._history.append(text)
             del self._history[:-_HISTORY_MAX]
@@ -660,7 +673,7 @@ class EthernetPage(LinkToolPage):
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("net.err", err=str(exc)))
             return
-        self.traffic.append_tx(data, peer=self._selected_peer() or tr("net.peer_all"))
+        self.traffic.append_tx(data, peer=self._tx_peer())
 
     def eventFilter(self, obj, event):  # noqa: N802
         from PySide6.QtCore import QEvent, Qt
@@ -750,7 +763,7 @@ class EthernetPage(LinkToolPage):
 
     def _on_error(self, message: str) -> None:
         self.traffic.append_status(tr("net.err", err=message))
-        self._opened = False
+        self.link.transition(LinkState.FAILED, message)
         self._peer_connected = False
         self._set_params_locked(False)
         self._set_send_enabled(False)
@@ -821,5 +834,5 @@ class EthernetPage(LinkToolPage):
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("net.err", err=str(exc)))
             return str(exc)
-        self.traffic.append_tx(data, peer=peer or "")
+        self.traffic.append_tx(data, peer=peer or self._tx_peer())
         return ""

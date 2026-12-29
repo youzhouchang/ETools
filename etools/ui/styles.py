@@ -68,6 +68,57 @@ LIGHT = Theme(
     on_accent="#FFFFFF",
 )
 
+
+@dataclass(frozen=True)
+class ConsoleColors:
+    base: str
+    ink: str
+    edge: str
+    input: str
+    selection: str
+    selected: str
+    soft: str
+    soft_edge: str
+    meta: str
+    rx: str
+    tx: str
+    match: str
+    matched: str
+
+
+CONSOLES = {
+    "dark": ConsoleColors(
+        base="#141C27",
+        ink="#DCE6F3",
+        edge="#364557",
+        input="#202D3F",
+        selection="#28568A",
+        selected="#F8FBFF",
+        soft="#162722",
+        soft_edge="#36574D",
+        meta="#93A9C1",
+        rx="#62DDC0",
+        tx="#88BBFF",
+        match="#F9D589",
+        matched="#352307",
+    ),
+    "light": ConsoleColors(
+        base="#FAFCFF",
+        ink="#1C3045",
+        edge="#C3D0DF",
+        input="#EEF5FF",
+        selection="#C5DEFF",
+        selected="#102F52",
+        soft="#E6F1EA",
+        soft_edge="#ABC7B8",
+        meta="#506479",
+        rx="#006B5A",
+        tx="#1756A9",
+        match="#FFE29B",
+        matched="#352307",
+    ),
+}
+
 THEMES: dict[str, Theme] = {"dark": DARK, "light": LIGHT}
 
 # Cached arrow PNG files (Qt QSS cannot use data: URLs reliably)
@@ -130,7 +181,7 @@ def _cleanup_tmp() -> None:
 
 
 def arrow_file(color: str, direction: str = "down") -> str:
-    """Write a small triangle PNG (up/down) and return its path for QSS url()."""
+    """Cache the theme-colored arrow and check mark PNGs used by QSS."""
     key = f"{direction}_{color.lower()}"
     if key in _arrow_files and Path(_arrow_files[key]).exists():
         return _arrow_files[key]
@@ -144,7 +195,12 @@ def arrow_file(color: str, direction: str = "down") -> str:
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(QPen(Qt.PenStyle.NoPen))
     p.setBrush(QBrush(QColor(color)))
-    if direction == "up":
+    if direction == "check":
+        pen = QPen(QColor(color), 1.7)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawPolyline(QPolygon([QPoint(2, 5), QPoint(4, 7), QPoint(8, 3)]))
+    elif direction == "up":
         p.drawPolygon(QPolygon([QPoint(1, 7), QPoint(9, 7), QPoint(5, 2)]))
     else:
         p.drawPolygon(QPolygon([QPoint(1, 3), QPoint(9, 3), QPoint(5, 8)]))
@@ -159,10 +215,24 @@ def arrow_file(color: str, direction: str = "down") -> str:
 def build_stylesheet(theme: str | Theme = "dark") -> str:
     t = theme if isinstance(theme, Theme) else get_theme(theme)
     fields = dict(t.__dict__)
+    console = CONSOLES.get(t.name, CONSOLES["dark"])
+    fields.update({"io_" + k: v for k, v in vars(console).items()})
     fields["arrow_url"] = arrow_file(t.text_dim).replace("\\", "/")
     fields["spin_up_url"] = arrow_file(t.text_dim, "up").replace("\\", "/")
     fields["spin_down_url"] = arrow_file(t.text_dim, "down").replace("\\", "/")
+    fields["check_url"] = Path(arrow_file(t.on_accent, "check")).as_posix()
     return _QSS.format(**fields)
+
+
+def apply_stylesheet(app, sheet: str) -> None:
+    """Hold top-level Python widgets alive while Qt repolishes their children."""
+    if app.styleSheet() == sheet:
+        return
+    # StyleChange calls back into Python. Cyclic collection during those calls can
+    # otherwise destroy an unreferenced window while Qt is traversing its widgets.
+    windows = app.topLevelWidgets()
+    app.setStyleSheet(sheet)
+    del windows
 
 
 def theme_combo_stylesheet(t: Theme) -> str:

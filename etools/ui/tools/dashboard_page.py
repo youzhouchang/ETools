@@ -5,7 +5,9 @@ The field list and the live dashboard are two views of one JSON project.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, Signal
+import time
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QTableWidget,
@@ -48,6 +51,7 @@ from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
 from etools.ui.tools.base import ToolPage
 from etools.ui.widgets.dash_canvas import DashCanvas, DashPalette
+from etools.ui.widgets.dash_trend import DashTrend
 
 
 class _Relay(QObject):
@@ -95,6 +99,8 @@ class DashboardPage(ToolPage):
     def _build(self) -> None:
         self._items: list[DashWidget] = []
         self._last_frame: dict[str, float] = {}
+        self._stamps = {}
+        self._paused = {}
         self._relay = _Relay(self)
         self._relay.frame.connect(self._on_frame)
         self._listener = lambda source, frame: self._relay.frame.emit(source, frame)
@@ -233,17 +239,29 @@ class DashboardPage(ToolPage):
         switch = QHBoxLayout()
         self.view_btn = QPushButton(tr("dash.view"))
         self.fields_btn = QPushButton(tr("dash.fields"))
-        for btn in (self.view_btn, self.fields_btn):
-            btn.setObjectName("ghost")
+        self.monitor_btn = QPushButton()
+        for btn in (self.monitor_btn, self.view_btn, self.fields_btn):
+            btn.setObjectName("dashMode")
             btn.setCheckable(True)
             btn.setFixedHeight(28)
             switch.addWidget(btn)
-        switch.addStretch(1)
+        self.status = QLabel()
+        self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        switch.addWidget(self.status, 1)
+        self.hold_btn = QPushButton()
+        self.hold_btn.setObjectName("dashHold")
+        self.hold_btn.setCheckable(True)
+        self.hold_btn.setMinimumHeight(30)
+        self.hold_btn.toggled.connect(self._hold)
+        switch.addWidget(self.hold_btn)
         lay.addLayout(switch)
 
         self.stack = QStackedWidget()
         self.canvas = DashCanvas()
         self.empty = self.canvas.notice
+        self.canvas.start.clicked.connect(self._starter_layout)
+        self.canvas.open_layout.clicked.connect(self._load_file)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -255,7 +273,13 @@ class DashboardPage(ToolPage):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.stack.addWidget(scroll)
         self.stack.addWidget(self.table)
-        lay.addWidget(self.stack, 1)
+        lay.addWidget(self.stack, 3)
+        self.trend = DashTrend()
+        lay.addWidget(self.trend, 2)
+        self.monitor_btn.clicked.connect(lambda: self._show(2))
+        self._clock = QTimer(self)
+        self._clock.setInterval(120)
+        self._clock.timeout.connect(self._update_status)
 
         self.view_btn.clicked.connect(lambda: self._show(0))
         self.fields_btn.clicked.connect(lambda: self._show(1))
@@ -289,7 +313,7 @@ class DashboardPage(ToolPage):
         self._fill_attitude_shapes()
         self._load_prefs()
         self.autosave_prefs()
-        self._show(0)
+        self.source.currentIndexChanged.connect(self._source_changed)
         self.retranslate()
 
     def retranslate(self) -> None:
@@ -322,9 +346,16 @@ class DashboardPage(ToolPage):
         self.remove_btn.setText(tr("dash.remove"))
         self.save_btn.setText(tr("dash.save"))
         self.load_btn.setText(tr("dash.load"))
-        self.view_btn.setText(tr("dash.view"))
+        self.monitor_btn.setText(tr("dash.monitor"))
+        self.view_btn.setText(tr("dash.layout"))
+        self.hold_btn.setText(tr("dash.resume" if self.hold_btn.isChecked() else "dash.freeze"))
+        self.hold_btn.setToolTip(tr("dash.freeze_tip"))
+
         self.fields_btn.setText(tr("dash.fields"))
         self.empty.setText(tr("dash.empty"))
+        self.canvas.help.setText(tr("dash.intro"))
+        self.canvas.start.setText(tr("dash.starter"))
+        self.canvas.open_layout.setText(tr("dash.load"))
         self.table.setHorizontalHeaderLabels(
             [
                 tr("dash.type"),
@@ -380,15 +411,16 @@ class DashboardPage(ToolPage):
         self.source.clear()
         self.source.addItem(tr("dash.source.any"), "any")
         self.source.addItem(tr("tool.serial"), "serial")
+        self.source.addItem(tr("bench.signals"), "protocol")
+        for i in range(2, 9):
+            self.source.addItem(tr("tool.serial") + f" {i}", f"serial{i}")
         self.source.addItem(tr("tool.ethernet"), "ethernet")
         self.source.addItem(tr("tool.mqtt"), "mqtt")
         self.source.addItem(tr("dash.source.lua"), LUA_SOURCE)
         self.source.blockSignals(False)
 
     def _palette_entries(self) -> list[tuple[str, str, str]]:
-        rows = [
-            (kind, "", key) for kind, key in _TYPE_KEYS.items() if kind != "attitude3d"
-        ]
+        rows = [(kind, "", key) for kind, key in _TYPE_KEYS.items() if kind != "attitude3d"]
         rows.extend(("attitude3d", shape, key) for shape, key in _ATTITUDE_SHAPE_KEYS.items())
         return rows
 
@@ -439,10 +471,117 @@ class DashboardPage(ToolPage):
             self.style_combo.setCurrentIndex(index)
         self.style_combo.blockSignals(False)
 
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._clock.start()
+        self._update_status()
+
+    def hideEvent(self, event):  # noqa: N802
+        self._clock.stop()
+        super().hideEvent(event)
+
+    def _starter_layout(self):
+        if self._items:
+            return
+        for i, kind in enumerate(("gauge", "bar", "value")):
+            spec = new_widget(kind)
+            spec.bind = str(i + 1)
+            spec.title = tr("dash.input", n=i + 1)
+            spec.row_span = 12
+            spec.col_span = 4
+            self._items.append(spec)
+        if self.source.currentData() == "protocol":
+            self.lua_source("any")
+        self._rebuild()
+        self._show(2)
+        self._persist()
+
     def _show(self, index: int) -> None:
-        self.stack.setCurrentIndex(index)
+        active = index == 2
+        self.splitter.widget(0).setVisible(not active)
+        self.stack.setCurrentIndex(0 if active else index)
+        self.monitor_btn.setChecked(active)
+        self.canvas.set_monitor(active)
+        self._select_trace(self.table.currentRow())
+
         self.view_btn.setChecked(index == 0)
         self.fields_btn.setChecked(index == 1)
+
+    def _select_trace(self, index):
+        cards = self.canvas.cards
+        if index < 0 or index >= len(cards):
+            index = next((i for i, c in enumerate(cards) if c.spec.type in _ALL_VALUE), -1)
+        card = cards[index] if self.canvas.monitor and index >= 0 else None
+        if card:
+            self.canvas.highlight(index)
+        self.trend.select(card)
+        self.trend.setVisible(bool(card and card.spec.type in _ALL_VALUE))
+
+    def _hold(self, paused):
+        self.hold_btn.setText(tr("dash.resume" if paused else "dash.freeze"))
+        if not paused:
+            for card in self.canvas.cards:
+                entry = self._paused.get(id(card.spec))
+                if entry:
+                    card.push(*entry)
+                    if card.last_sample == entry[1]:
+                        self._stamps[id(card.spec)] = entry[1]
+            self._paused.clear()
+        else:
+            for card in self.canvas.cards:
+                card.freeze()
+        self._update_status()
+
+    def _source_changed(self):
+        if self._loading:
+            return
+        self._last_frame.clear()
+        self._stamps.clear()
+        self._paused.clear()
+        self.hold_btn.setChecked(False)
+        self._rebuild()
+
+    def _update_status(self):
+        if not self.isVisible():
+            return
+        now = time.monotonic()
+        cards = self.canvas.cards
+        paused = self.hold_btn.isChecked()
+        states = [c.freshness(now, paused) for c in cards]
+        state = "wait"
+        if paused:
+            state = "held"
+        elif "live" in states:
+            state = "live"
+        elif "stale" in states:
+            state = "stale"
+        status = tr("dash." + state)
+        if state == "live":
+            status += f"  {states.count('live')}/{len(cards)}"
+        for level in ("crit", "warn"):
+            count = sum(c.level == level for c in cards)
+            if count:
+                status += f"    {tr('dash.level.' + level)} {count}"
+        text = f"{self.source.currentText()}    ·    {status}   "
+        self.status.setToolTip(text)
+        self.status.setText(
+            self.status.fontMetrics().elidedText(text, Qt.ElideLeft, self.status.width())
+        )
+        if self.trend.isVisible() and self.trend.card and not paused:
+            stamp = self.trend.card.last_sample
+            if stamp != getattr(self, "_drawn", None):
+                self.trend.update()
+                self._drawn = stamp
+
+    def _feed_card(self, card, frame):
+        stamp = time.monotonic()
+        if self.hold_btn.isChecked():
+            if any(lookup(frame, k) is not None for k in card.spec.binds()):
+                self._paused[id(card.spec)] = (frame, stamp)
+            return
+        card.push(frame, stamp)
+        if card.last_sample == stamp:
+            self._stamps[id(card.spec)] = stamp
 
     def _form_spec(self) -> DashWidget:
         return DashWidget(
@@ -504,8 +643,18 @@ class DashboardPage(ToolPage):
             return
         self._items[row] = spec
         card = self.canvas.refresh_card(row)
-        if card is not None and self._last_frame:
-            card.push(self._last_frame)
+        self._select_trace(row)
+        if id(previous) in self._paused:
+            self._paused[id(spec)] = self._paused.pop(id(previous))
+        stamp = self._stamps.pop(id(previous), None)
+        if (
+            card is not None
+            and self._last_frame
+            and stamp is not None
+            and not self.hold_btn.isChecked()
+        ):
+            self._stamps[id(spec)] = stamp
+            card.push(self._last_frame, stamp)
         self._fill_table(keep_row=row)
         self._persist()
 
@@ -529,6 +678,10 @@ class DashboardPage(ToolPage):
         spec.row_span = previous.row_span
         spec.col_span = previous.col_span
         self._items[row] = spec
+        if previous.bind == spec.bind:
+            for cache in (self._paused, self._stamps):
+                if id(previous) in cache:
+                    cache[id(spec)] = cache.pop(id(previous))
         self._rebuild()
         self._persist()
 
@@ -546,6 +699,7 @@ class DashboardPage(ToolPage):
             return
         spec = self._items[row]
         self.canvas.highlight(row)
+        self._select_trace(row)
         self._loading = True
         try:
             self._load_spec(spec)
@@ -604,12 +758,18 @@ class DashboardPage(ToolPage):
         ensure_layout(self._items)
         self.canvas.set_items(self._items)
         self._fill_table()
-        if self._last_frame:
+        self._select_trace(self.table.currentRow())
+        self._paused = {id(s): self._paused[id(s)] for s in self._items if id(s) in self._paused}
+        self._stamps = {id(s): self._stamps[id(s)] for s in self._items if id(s) in self._stamps}
+        if self._last_frame and not self.hold_btn.isChecked():
             for card in self.canvas.cards:
-                card.push(self._last_frame)
+                stamp = self._stamps.get(id(card.spec))
+                if stamp is not None:
+                    card.push(self._last_frame, stamp)
 
     def _on_canvas_changed(self) -> None:
         self._fill_table()
+        self._select_trace(self.table.currentRow())
         self._persist()
 
     def _on_canvas_selected(self, index: int) -> None:
@@ -617,6 +777,17 @@ class DashboardPage(ToolPage):
             self.table.clearSelection()
             return
         self.table.selectRow(index)
+        self._select_trace(index)
+
+    def protocol_frame(self, frame):
+        if self.source.currentData() not in ("any", "protocol"):
+            return
+        keys = {k for spec in self._items for k in spec.binds()}
+        self._last_frame = {k: v for k, v in self._last_frame.items() if k in keys}
+        self._last_frame.update({k: v for k, v in frame.items() if k in keys})
+        for spec, card in zip(self._items, self.canvas.cards, strict=False):
+            if any(bind in frame for bind in spec.binds()):
+                self._feed_card(card, self._last_frame)
 
     def _on_frame(self, source: str, frame: object) -> None:
         if not isinstance(frame, dict):
@@ -629,7 +800,7 @@ class DashboardPage(ToolPage):
     def _show_frame(self, frame: dict) -> None:
         self._last_frame = dict(frame)
         for card in self.canvas.cards:
-            card.push(frame)
+            self._feed_card(card, self._last_frame)
 
     # -- Lua bridge helpers --------------------------------------------
 
@@ -760,6 +931,7 @@ class DashboardPage(ToolPage):
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
             self._items = project_from_json(text)
+            self._show(2 if self._items else 0)
         except (OSError, ValueError, TypeError) as exc:
             self.empty.setText(str(exc))
             return
@@ -768,6 +940,11 @@ class DashboardPage(ToolPage):
 
     def _load_prefs(self) -> None:
         prefs = load_tool_prefs(self.tool_id)
+        self._stamps.clear()
+        self._paused.clear()
+        self.hold_btn.setChecked(False)
+        self._last_frame.clear()
+        self._items = []
         raw = prefs.get("project")
         if isinstance(raw, str) and raw.strip():
             try:
@@ -779,6 +956,7 @@ class DashboardPage(ToolPage):
         if index >= 0:
             self.source.setCurrentIndex(index)
         self._rebuild()
+        self._show(2 if self._items else 0)
 
     def _persist(self) -> None:
         save_tool_prefs(

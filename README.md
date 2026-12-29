@@ -13,6 +13,13 @@ CAN / SSH 终端**工具，并提供地图和可配置仪表盘。
 
 ## 功能
 
+### 多设备联调
+
+- 在串口页按 USB 身份绑定开发板，在烧录页按 UID 绑定调试探针。两项设置独立保存。绑定设备缺失或有冲突时，暂停连接。
+- 串口普通发送使用有序后台队列。断开后丢弃待写入数据，定时发送需手动恢复。
+- 按 `Ctrl+Shift+T` 查看串口、CAN、RTT、网络统一时间轴，可按来源、方向和内容筛选并导出 CSV。点击右下角任务按钮管理连接及进行中的工作。
+- [多板调试步骤与时间戳说明](docs/guide.md)
+
 ### 烧录工具（Program）
 
 - 探针自动发现与连接（ST-Link / J-Link / CMSIS-DAP）
@@ -73,22 +80,26 @@ CAN / SSH 终端**工具，并提供地图和可配置仪表盘。
 
 左侧「MCP」页可在本机启动一个 MCP 服务（Streamable HTTP，默认 `http://127.0.0.1:8765/mcp`），让 Cursor、Claude 等 Agent 直接读取仿真器、串口、网口、CAN、MQTT 的实时状态与收发数据，用来定位和排查问题。
 
-- 使用：在 MCP 页点「启动」，复制页面上生成的客户端配置（Cursor / Claude Desktop / Claude Code / curl），粘贴到 Agent 的 MCP 设置中；Agent 先调用 `get_overview` 获取全局状态和排查提示。
+- 在 MCP 页启动服务，选择 Codex CLI、Cursor、Claude Desktop、Claude Code 或 curl。使用「复制配置」获取可用配置，预览默认隐藏令牌。Codex CLI 从环境变量 `ETOOLS_MCP_TOKEN` 读取令牌。详见[接入与多板调试示例](docs/guide.md#让-agent-通过-mcp-调试)。
+- 先调用 `get_overview` 查看权限和已创建的链路。串口开关、收发、控制线、Modbus 和流量查询支持 `source=serial` 至 `serial8`，省略串口操作的来源时沿用主串口。`timeline_read` 可按端口和全局游标读取串口、CAN、网络、RTT 及事件标记。`dashboard_read` 提供当前仪表盘数值、单位、告警和数据时效。
+- 在「新建 Agent」中选择监视、协议与回放、探针或串口工具组，给不同客户端分配临时令牌。串口组独占指定槽位的 MCP 收发，诊断数据共享。主令牌保留完整工具集。详见[会话与权限](docs/guide.md#为不同-agent-分配工具)。
+- [协议与回放](docs/guide.md#protobuf-接入与请求统计)支持 `protobuf_schema`、`protobuf_encode`、`protobuf_decode`、`transactions_read` 和 `capture_replay`。开启控制后可用 `protobuf_transact` 收发和 `capture_record` 录制。
+- [调试工作流](docs/guide.md#工作流与自动化测试)提供 `debug_workflow` 上电检查、固件比对和稳定性汇总。主令牌开启控制后可用 `test_plan` 批量执行 Lua 用例，通过 `job_status` 获取报告。
 - 只读工具（默认可用）：
-  - 总览与排错：`get_overview`、`link_status`、`get_app_log`、`log_search`（文本 / 正则 / 级别 / 时间窗）、`get_errors`（带分类、含义和处理建议的最近错误）、`diagnose_connection`（规则化解释“为什么连不上”）、`get_tasks`、`get_file_roots`、`job_status / job_list / job_cancel`。
+  - 总览与排错：`get_overview`、`link_status`、`get_app_log`、`log_search`（文本 / 正则 / 级别 / 时间窗）、`get_errors`（带分类、含义和处理建议的最近错误）、`diagnose_connection`（规则化解释“为什么连不上”）、`get_tasks`、`get_file_roots`、`job_status / job_list`。
   - 数据：`traffic_read`（按 `after_seq` 游标增量读取）、`traffic_wait_for`、`can_heartbeats`、`can_decode`（用 DBC 解成物理量）。
   - 探针读：`probe_list / status / core_state / read_memory`、`probe_read_flash`、`probe_dump_memory`（大块存文件并返回 SHA-256）、`probe_read_uid`、`probe_option_bytes_read`、`probe_verify_image`（只读比对固件，不复位）、`probe_read_peripheral`（SVD 寄存器 + 位域解码）、`probe_read_variable`（按 ELF 符号和 DWARF 类型读全局变量 / 结构体 / 数组）、`probe_symbolize`（地址 → 函数+偏移 / 文件:行）、`probe_rtos_threads`、`probe_diagnose_fault`（故障位解释 + PC/LR 符号化）。
-  - 协议：`modbus_read`、`canopen_sdo_read`（含分段上传）、`sftp_list`、`util_checksum`、`util_convert`。
+  - 协议：`sftp_list`、`util_checksum`、`util_convert`。
   - Lua：`script_list / read / check`（只编译，不运行）、`script_status`。
-- 控制工具（需勾选「允许控制」，默认关闭）：`serial_open / close / send / set_lines / transact`、`net_open / send / close / transact`、`can_send`、`modbus_write`、`canopen_sdo_write`、`canopen_nmt`、`probe_connect / disconnect / reset / halt / resume`、`probe_write_memory`、`probe_write_peripheral`、`rtt_start / stop / write / status`、`swo_start / stop / status`、`script_save`、`script_run`（默认 `etools.flash` 只读）、`script_stop`、`sftp_get`。
+- 控制工具（需勾选「允许控制」，默认关闭）：`serial_open / close / send / set_lines / transact`、`net_open / send / close / transact`、`can_send`、`modbus_read`、`modbus_write`、`canopen_sdo_read`、`canopen_sdo_write`、`job_cancel`、`canopen_nmt`、`probe_connect / disconnect / reset / halt / resume`、`probe_write_memory`、`probe_write_peripheral`、`rtt_start / stop / write / status`、`swo_start / stop / status`、`script_save`、`script_run`（默认 `etools.flash` 只读）、`script_stop`、`sftp_get`。
 - 危险工具（需再勾选「允许危险操作」，**且每次调用都会弹窗由你确认**）：`flash_erase`、`flash_program`、`option_bytes_write`（弹窗列出每个字段的改动，解除读保护会提示“将擦除整片 Flash”，RDP Level 2 一律拒绝）、`serial_file_transfer`、`sftp_put`、`ssh_exec`，以及 `script_run allow_flash=true`。耗时操作以任务方式运行，返回 `job_id` 后用 `job_status` 轮询。
 - 安全：
   - 只监听 `127.0.0.1`，校验 Host / Origin（防 DNS 重绑定）并要求 Bearer 令牌；令牌保存在独立的 0600 文件中，不写入 `config.json`。
-  - 文件读取白名单：Agent 只能读取 MCP 输出目录（配置目录下的 `mcp_files`）、「烧录」页当前固件所在目录（仅该目录下的文件），以及你在 MCP 页「允许 Agent 读取的文件夹」里添加的目录；并且按用途限制扩展名（固件 / ELF / SVD / DBC / EDS / Lua）。Agent 生成的文件只写入输出目录，文件名会被清理。
+  - 文件读取白名单：Agent 只能读取 MCP 输出目录（配置目录下的 `mcp_files`）、「烧录」页当前固件所在目录（仅该目录下的文件），以及你在 MCP 页「允许 Agent 读取的文件夹」里添加的目录；并且按用途限制扩展名（固件 / ELF / SVD / DBC / EDS / Lua / .proto / .etlog）。Agent 生成的文件只写入输出目录，文件名会被清理。
   - 写内存策略：只允许写 RAM 和普通外设寄存器；Flash、选项字节、Flash 控制器寄存器（STM32 / GD32 / AT32 / nRF）和 0xE0000000 以上的内核系统区一律拒绝；未识别芯片系列时只允许写 RAM。
   - SSH / SFTP 只使用「终端」页已经连接的会话，Agent 接触不到密码或私钥。
   - 单次返回内容限制在 60k 字符。
-- 仅支持 stdio 的客户端可使用 `python -m etools.mcp_stdio --url http://127.0.0.1:8765/mcp`（令牌通过环境变量 `ETOOLS_MCP_TOKEN` 传入）转发。
+- 仅支持 stdio 的客户端使用页面生成的绝对路径配置。转发脚本只需要 Python 3.10+，无需单独安装 ETools Python 包。
 
 ## 设置记忆
 
@@ -100,8 +111,13 @@ MCP 的「允许控制」「允许危险操作」出于安全**不会被记住**
 
 ## 项目配置与联调
 
-- **文件 → 项目配置**：保存当前芯片、固件、串口/网络/CAN/SSH 参数、脚本选择和联调参数；可复制、导入、导出项目 JSON。应用项目之前需断开连接并停止任务。固件和脚本仍使用本机路径/名称，分享配置时需另行提供这些文件。
-- **文件 → 烧录与联调**：先连接探针和串口，再选择固件，填写可选启动标记、测试命令和预期响应。流程按烧录、复位、启动等待、发送、响应判定执行；报告包含每步结果和时间。停止会等待当前烧录/复位结束。
+- 项目配置可保存串口和探针绑定、工作区、时间轴筛选和触发条件、串口解析模板、信号选择及 Protobuf 设置。
+- 时间轴支持事件标记、跨链路 .etlog 录制与离线回放。双击报文可检查字段、补齐校验或使用 Protobuf 页面在 TextFormat 与 HEX 间转换（已内置编译器和运行时）。
+- **开始 → 并行串口工作区**（Ctrl+Shift+U），最多 8 路串口共享时间轴与录制。视图菜单提供 Protobuf 消息树编辑、DeteXLight 请求统计与 Lua 批量测试。双击波形信号可配置物理量和仪表盘告警。
+- 「视图 → 协议解析与波形」支持变长与嵌套结构、Protobuf 载荷、DeteXLight 预设及 CAN DBC 联合波形。Lua 提供 `etools.protobuf` 编解码和 CRC32 封装接口。参见[使用教程](docs/guide.md)和[离线示例](docs/examples)。
+
+- **开始 → 项目配置**：保存当前芯片、固件、串口/网络/CAN/SSH 参数、脚本选择和联调参数；可复制、导入、导出项目 JSON。应用项目之前需断开连接并停止任务。固件和脚本仍使用本机路径/名称，分享配置时需另行提供这些文件。
+- **开始 → 烧录与联调**：先连接探针和串口，再选择固件，填写可选启动标记、测试命令和预期响应。流程按烧录、复位、启动等待、发送、响应判定执行；报告包含每步结果和时间。停止会等待当前烧录/复位结束。
 - **查看 → 显示工具名称**：切换图标导航与带名称导航。工具图标上的绿色/黄色标记表示已连接/正在执行任务。
 - 收发监视器 **保存采集 / 回放采集**：JSON 保留原始时间、方向、对端与字节数据；回放按原始间隔显示到监视器，不向设备发送。内存保留最近 5000 条且最多 4 MiB，单条最多 64 KiB；长时间完整记录使用自动日志。
 - **暂停显示**继续采集，恢复后显示保留的记录。文本导出包含当前保留的原始记录；普通日志保存当前显示内容。
@@ -124,8 +140,10 @@ MCP 的「允许控制」「允许危险操作」出于安全**不会被记住**
 ## 安装
 
 ```powershell
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 ```
+
+使用 Conda 时，请先执行 `conda activate etools`。更新源码后若新增依赖，请在同一环境重新执行上述安装命令。Protobuf 功能使用 `protobuf` 和 `grpcio-tools`，无需单独安装 `google` 或系统 `protoc`。
 
 ## 运行
 

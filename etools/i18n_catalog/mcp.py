@@ -1,6 +1,17 @@
 """UI strings for the MCP server tool."""
 
 ZH = {
+    "mcp.profile_serial": "串口 · 收发",
+    "mcp.profile_probe": "探针 · 只读",
+    "mcp.profile_analysis": "协议与回放 · 只读",
+    "mcp.profile_monitor": "监视 · 只读",
+    "mcp.agent_port": "独占 MCP 串口收发",
+    "mcp.agent_no_port": "请先打开并核对串口",
+    "mcp.agent_profile": "选择工具组。诊断数据共享，临时令牌退出后失效。",
+    "mcp.agent_name": "Agent 名称（字母、数字、短横线、下划线）",
+    "mcp.agent_revoke": "撤销",
+    "mcp.agent_add": "新建 Agent",
+    "mcp.agent_main": "主令牌 · 全部工具",
     "tool.mcp": "MCP 服务",
     "tool.mcp_tip": "让 AI Agent 通过 MCP 访问探针 / 串口 / 网口 / CAN / MQTT",
     "mcp.title": "MCP 服务器",
@@ -46,9 +57,9 @@ ZH = {
         "1. 点“启动服务”。2. 把下面的配置粘贴到 Agent 的 MCP 设置里。"
         "3. 让 Agent 先调用 get_overview。"
     ),
-    "mcp.stdio_note": (
-        "仅支持 stdio 的客户端通过 etools.mcp_stdio 转发到本服务，需要本机安装 Python 和 ETools。"
-    ),
+    "mcp.stdio_note": "内置转发脚本需要 Python 3.10+，请保持 ETools 服务运行。",
+    "mcp.codex_note": "请在启动 Codex 的环境中设置 ETOOLS_MCP_TOKEN，命令中不包含令牌。",
+    "mcp.copy_note": "点击复制配置会包含完整令牌，请勿分享。",
     "mcp.col.name": "工具",
     "mcp.col.access": "权限",
     "mcp.col.desc": "说明",
@@ -94,6 +105,17 @@ ZH = {
 }
 
 EN = {
+    "mcp.profile_serial": "Serial · Send and receive",
+    "mcp.profile_probe": "Probe · Read only",
+    "mcp.profile_analysis": "Protocols and replay · Read only",
+    "mcp.profile_monitor": "Monitor · Read only",
+    "mcp.agent_port": "Exclusive MCP serial access",
+    "mcp.agent_no_port": "Open and verify a serial port first",
+    "mcp.agent_profile": "Shared diagnostics. Tokens expire on exit. Select tool group.",
+    "mcp.agent_name": "Agent name (letters, digits, - or _)",
+    "mcp.agent_revoke": "Revoke",
+    "mcp.agent_add": "Add agent",
+    "mcp.agent_main": "Main token · All tools",
     "tool.mcp": "MCP Server",
     "tool.mcp_tip": "Let AI agents reach the probe / serial / network / CAN / MQTT through MCP",
     "mcp.title": "MCP server",
@@ -144,10 +166,9 @@ EN = {
         "1. Press Start server. 2. Paste the config below into the agent's MCP settings. "
         "3. Ask the agent to call get_overview first."
     ),
-    "mcp.stdio_note": (
-        "stdio-only clients relay through etools.mcp_stdio and need Python and ETools "
-        "installed on this machine."
-    ),
+    "mcp.stdio_note": "The bundled relay requires Python 3.10+. Keep the ETools service running.",
+    "mcp.codex_note": "Set ETOOLS_MCP_TOKEN before launching Codex. The command omits it.",
+    "mcp.copy_note": "Copy configuration includes the full token. Keep it private.",
     "mcp.col.name": "Tool",
     "mcp.col.access": "Access",
     "mcp.col.desc": "Description",

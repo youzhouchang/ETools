@@ -51,6 +51,7 @@ from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
 from etools.ui.tools.base import LinkToolPage
+from etools.ui.tools.link_controller import LinkState
 from etools.ui.widgets.traffic_view import TrafficView, parse_hex_input
 
 
@@ -251,6 +252,7 @@ class CanPage(LinkToolPage):
         self.rtr_check = QCheckBox(tr("can.rtr"))
         self.rtr_check.setFixedHeight(28)
         self.frame_data = QLineEdit("01 02 03 04")
+        self.frame_data.setObjectName("txInput")
         self.frame_data.setFixedHeight(28)
         self.frame_data.setPlaceholderText("DE AD BE EF …")
         self.send_btn = QPushButton(tr("can.send"))
@@ -394,9 +396,7 @@ class CanPage(LinkToolPage):
             [tr("can.sig_msg"), tr("can.sig_name"), tr("can.sig_value"), tr("can.sig_unit")]
         )
         self.lbl_trace.setText(tr("can.trace"))
-        self.rec_btn.setText(
-            tr("can.rec_stop") if self._trace_writer else tr("can.rec_start")
-        )
+        self.rec_btn.setText(tr("can.rec_stop") if self._trace_writer else tr("can.rec_start"))
         self.play_btn.setText(tr("can.play"))
         self.pdo_table.setHorizontalHeaderLabels(
             ["PDO", tr("can.pdo_dir"), "Index/Sub", tr("can.pdo_name")]
@@ -489,7 +489,7 @@ class CanPage(LinkToolPage):
         except Exception:  # noqa: BLE001
             return False
         peer = f"{int(arb_id):08X}" if ext else f"{int(arb_id):03X}"
-        self.traffic.append_tx(payload, peer=peer)
+        self.traffic.append_tx(payload, peer=peer + (" RTR" if rtr else ""))
         self._trace_tx(arb_id, payload, ext=ext, rtr=rtr)
         return True
 
@@ -515,6 +515,7 @@ class CanPage(LinkToolPage):
         try:
             cob, payload = nmt_frame(cmd, int(node))
             self._link.send(cob, payload)
+            self.traffic.packet.emit("TX", f"{cob:03X}", payload)
         except Exception:  # noqa: BLE001
             return False
         return True
@@ -529,6 +530,7 @@ class CanPage(LinkToolPage):
                 frame for frame in self._lua_frames if int(frame.get("id", -1)) != cob
             ]
             self._link.send(cob, payload)
+            self.traffic.packet.emit("TX", f"{cob:03X}", payload)
         except Exception:  # noqa: BLE001
             return False
         return True
@@ -554,9 +556,7 @@ class CanPage(LinkToolPage):
                 return self._lua_frames.pop(position)
         return None
 
-    def lua_sdo_write(
-        self, node: int, index: int, subindex: int, value: str
-    ) -> bool:
+    def lua_sdo_write(self, node: int, index: int, subindex: int, value: str) -> bool:
         if not self._opened:
             return False
         text = str(value or "").strip()
@@ -569,6 +569,7 @@ class CanPage(LinkToolPage):
                 raw = encode_uint(int(text, 0), 4)
             cob, payload = sdo_write_request(int(node), int(index), int(subindex), raw)
             self._link.send(cob, payload)
+            self.traffic.packet.emit("TX", f"{cob:03X}", payload)
         except Exception:  # noqa: BLE001
             return False
         return True
@@ -770,9 +771,7 @@ class CanPage(LinkToolPage):
             return
         from PySide6.QtWidgets import QFileDialog
 
-        path, _ = QFileDialog.getOpenFileName(
-            self, tr("can.play"), "", "CSV (*.csv);;All (*.*)"
-        )
+        path, _ = QFileDialog.getOpenFileName(self, tr("can.play"), "", "CSV (*.csv);;All (*.*)")
         if not path:
             return
         try:
@@ -822,7 +821,7 @@ class CanPage(LinkToolPage):
             self._stop_play()
             return
         peer = f"{frame.arbitration_id:08X}" if frame.is_extended else f"{frame.arbitration_id:03X}"
-        self.traffic.append_tx(frame.data, peer=peer)
+        self.traffic.append_tx(frame.data, peer=peer + (" RTR" if frame.is_rtr else ""))
         if not queue:
             self._stop_play()
             self.traffic.append_status(tr("can.play_done"))
@@ -834,7 +833,12 @@ class CanPage(LinkToolPage):
     def _load_prefs(self) -> None:
         prefs = load_tool_prefs(self.tool_id)
         if prefs.get("iface") is not None:
-            idx = self.iface.findData(prefs["iface"])
+            interface = prefs["iface"]
+            if isinstance(interface, list):
+                interface = tuple(interface)
+            idx = next(
+                (i for i in range(self.iface.count()) if self.iface.itemData(i) == interface), -1
+            )
             if idx >= 0:
                 self.iface.setCurrentIndex(idx)
         if prefs.get("channel"):
@@ -857,12 +861,11 @@ class CanPage(LinkToolPage):
         if prefs.get("ext_id") is not None:
             self.ext_check.setChecked(bool(prefs["ext_id"]))
         dbc_path = str(prefs.get("dbc_path") or "")
+        self._dbc = None
+        self.dbc_path.setText(dbc_path)
+        self._fill_signal_table()
         if dbc_path:
             self.load_dbc_file(dbc_path)
-        else:
-            self._dbc = None
-            self.dbc_path.clear()
-            self._fill_signal_table()
 
     def persist_prefs(self) -> None:
         data = self.iface.currentData()
@@ -920,6 +923,7 @@ class CanPage(LinkToolPage):
         if self._runner.busy:
             return
         if self._opened:
+            self._stop_play()
             self._link.close()
             self._opened = False
             self._set_connected_ui(False)
@@ -950,6 +954,10 @@ class CanPage(LinkToolPage):
 
         def done(_result) -> None:
             self.conn_btn.setEnabled(True)
+            if self.link.state == LinkState.FAILED:
+                link.close()
+                self._set_connected_ui(False)
+                return
             self._opened = True
             self._set_connected_ui(True)
             self.traffic.append_status(
@@ -958,10 +966,14 @@ class CanPage(LinkToolPage):
             self.persist_prefs()
 
         def fail(message: str) -> None:
+            self.link.transition(LinkState.FAILED, message)
             self.conn_btn.setEnabled(True)
             self._set_connected_ui(False)
             self.traffic.append_status(tr("can.err", err=message))
 
+        self.link.transition(LinkState.OPENING)
+        for field in (self.iface, self.channel, self.bitrate, self.fd_check, self.data_bitrate):
+            field.setEnabled(False)
         self.conn_btn.setEnabled(False)
         self.conn_btn.setText(tr("status.connecting"))
         self._runner.start(work, done, fail)
@@ -985,9 +997,7 @@ class CanPage(LinkToolPage):
             return
         try:
             data = (
-                parse_hex_input(self.frame_data.text())
-                if not self.rtr_check.isChecked()
-                else b""
+                parse_hex_input(self.frame_data.text()) if not self.rtr_check.isChecked() else b""
             )
         except ValueError:
             self.traffic.append_status(tr("can.err", err="bad hex"))
@@ -1005,6 +1015,7 @@ class CanPage(LinkToolPage):
             return
         peer = f"{arb:08X}" if self.ext_check.isChecked() else f"{arb:03X}"
         if self.rtr_check.isChecked():
+            self.traffic.packet.emit("TX", f"{peer} RTR", b"")
             self.traffic.append_status(f"TX [{peer}] RTR")
         else:
             self.traffic.append_tx(data, peer=peer)
@@ -1024,6 +1035,7 @@ class CanPage(LinkToolPage):
             # 0 broadcasts; UI node spin is 1..127 so also offer broadcast via 0 check
             cob, payload = nmt_frame(command, node)
             self._link.send(cob, payload)
+            self.traffic.packet.emit("TX", f"{cob:03X}", payload)
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("can.err", err=str(exc)))
             return
@@ -1050,6 +1062,7 @@ class CanPage(LinkToolPage):
         try:
             cob, payload = sdo_read_request(node, index, sub)
             self._link.send(cob, payload)
+            self.traffic.packet.emit("TX", f"{cob:03X}", payload)
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("can.err", err=str(exc)))
             return
@@ -1081,6 +1094,7 @@ class CanPage(LinkToolPage):
         try:
             cob, payload = sdo_write_request(node, index, sub, value)
             self._link.send(cob, payload)
+            self.traffic.packet.emit("TX", f"{cob:03X}", payload)
         except Exception as exc:  # noqa: BLE001
             self.traffic.append_status(tr("can.err", err=str(exc)))
             return
@@ -1104,6 +1118,7 @@ class CanPage(LinkToolPage):
         ext = bool(getattr(msg, "is_extended_id", False))
         rtr = bool(getattr(msg, "is_remote_frame", False))
         if rtr:
+            self.traffic.packet.emit("RX", f"{peer} RTR", b"")
             self.traffic.append_status(f"RX [{peer}] RTR")
         else:
             self.traffic.append_rx(data, peer=peer)
@@ -1130,13 +1145,12 @@ class CanPage(LinkToolPage):
                     )
                 )
             else:
-                self.traffic.append_status(
-                    tr("can.sdo_err", err=result.error or "SDO error")
-                )
+                self.traffic.append_status(tr("can.sdo_err", err=result.error or "SDO error"))
 
     def _on_error(self, message: str) -> None:
         self.traffic.append_status(tr("can.err", err=message))
-        self._opened = False
+        self.link.transition(LinkState.FAILED, message)
+        self._stop_play()
         self._set_connected_ui(False)
 
     def _refresh_hb_table(self) -> None:

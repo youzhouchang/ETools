@@ -12,6 +12,11 @@ from etools.i18n import tr
 class SerialTransferMixin:
     """File transfer controls and workers for SerialPage."""
 
+    @property
+    def _transferring(self) -> bool:
+        runner = getattr(self, "_runner", None)
+        return bool(runner and runner.busy)
+
     def _build_transfer_controls(self) -> None:
         """Protocol pickers, send/receive buttons, and the progress row."""
         self.xfer_proto = QComboBox()
@@ -52,33 +57,6 @@ class SerialTransferMixin:
         self.xfer_cancel_btn.setFixedHeight(18)
         self.xfer_cancel_btn.setVisible(False)
 
-    def _on_send_file(self) -> None:
-        from pathlib import Path
-
-        from PySide6.QtWidgets import QFileDialog
-
-        if not self._opened:
-            return
-        path, _ = QFileDialog.getOpenFileName(
-            self, tr("serial.send_file_title"), "", tr("hex.file_filter")
-        )
-        if not path:
-            return
-        try:
-            data = Path(path).read_bytes()
-        except OSError as exc:
-            self.traffic.append_status(tr("serial.send_file_err", err=str(exc)))
-            return
-        try:
-            self._link.write(data)
-        except Exception as exc:  # noqa: BLE001
-            self.traffic.append_status(tr("serial.send_file_err", err=str(exc)))
-            return
-        self.traffic.append_tx(data)
-        self.traffic.append_status(
-            tr("serial.send_file_done", name=Path(path).name, size=len(data))
-        )
-
     def _xfer_mode(self) -> str:
         return "checksum" if self.xmode_combo.currentData() == "checksum" else "crc"
 
@@ -107,33 +85,52 @@ class SerialTransferMixin:
         self._xfer_cancel = True
 
     def _on_xfer_progress(self, done: int, total: int) -> None:
-        # Called from a worker thread — only touch Qt via queued invoke-safe path.
-        def apply() -> None:
-            if total > 0:
-                self.xfer_progress.setMaximum(max(1, total))
-                self.xfer_progress.setValue(min(done, total))
-                self.xfer_progress.setFormat("%v / %m B")
-            else:
-                self.xfer_progress.setMaximum(0)  # busy indicator
-
-        from PySide6.QtCore import QTimer
-
-        QTimer.singleShot(0, apply)
+        if not self._transferring:
+            return
+        if total > 0:
+            self.xfer_progress.setMaximum(max(1, total))
+            self.xfer_progress.setValue(min(done, total))
+            self.xfer_progress.setFormat("%v / %m B")
+        else:
+            self.xfer_progress.setMaximum(0)
 
     def _run_transfer(
         self, label: str, work, on_result: Callable[[bool, str], None] | None = None
     ) -> None:
+        if self.writer.pending:
+            self.traffic.append_status(tr("usb.drain"))
+            if on_result:
+                on_result(False, tr("usb.drain"))
+            return
+        if not self._opened or self._transferring:
+            if on_result:
+                on_result(False, "serial port is closed or busy")
+            return
+        self._stop_cyclic()
+        if self._script_running:
+            self._on_script_stop()
+        self._reconfig_timer.stop()
         link = self._link
         link.begin_transfer()
         self._show_xfer_progress(True)
         self._set_send_enabled(False)
-        self.ymodem_btn.setEnabled(False)
-        self.ymodem_recv_btn.setEnabled(False)
+        controls = (
+            self.baud, self.xfer_proto, self.xmode_combo, self.cyclic_check,
+            self.script_run, self.dtr, self.rts,
+        )
+        for widget in controls:
+            widget.setEnabled(False)
 
-        def on_ok(result) -> None:
+        def finish() -> None:
             link.end_transfer()
             self._show_xfer_progress(False)
-            self._set_send_enabled(True)
+            self._set_send_enabled(self._opened)
+            for widget in controls:
+                widget.setEnabled(True)
+            self._update_connection_note()
+
+        def on_ok(result) -> None:
+            finish()
             if getattr(result, "ok", False):
                 extra = getattr(result, "filename", "") or ""
                 self.traffic.append_status(
@@ -156,9 +153,7 @@ class SerialTransferMixin:
                     on_result(False, str(message))
 
         def on_err(msg: str) -> None:
-            link.end_transfer()
-            self._show_xfer_progress(False)
-            self._set_send_enabled(True)
+            finish()
             self.traffic.append_status(tr("serial.ymodem_err", err=msg))
             if on_result is not None:
                 on_result(False, msg)
@@ -171,9 +166,7 @@ class SerialTransferMixin:
             self._runner.busy_changed.connect(lambda _busy: self.notify_state())
             runner = self._runner
         if not runner.start(work, on_ok, on_err):
-            link.end_transfer()
-            self._show_xfer_progress(False)
-            self._set_send_enabled(True)
+            finish()
             self.traffic.append_status(tr("serial.ymodem_err", err=label))
             if on_result is not None:
                 on_result(False, "another transfer or operation is running")
@@ -191,7 +184,7 @@ class SerialTransferMixin:
             return "serial port is not open"
         self.traffic.append_status(tr("serial.ymodem_start", name=name, size=len(data)))
         link = self._link
-        progress = self._on_xfer_progress
+        progress = self._relay.progress.emit
         cancelled = lambda: self._xfer_cancel  # noqa: E731
 
         def work():
@@ -249,12 +242,12 @@ class SerialTransferMixin:
         link = self._link
         mode = self._xfer_mode()
         xfer_cancel = lambda: self._xfer_cancel  # noqa: E731
-        progress = self._on_xfer_progress
+        progress = self._relay.progress.emit
+        proto = self.xfer_proto.currentData() or "ymodem"
 
         def work():
             from etools.core.file_xfer import send_file
 
-            proto = self.xfer_proto.currentData() or "ymodem"
             return send_file(
                 link.write,
                 link.transfer_read,
@@ -276,12 +269,12 @@ class SerialTransferMixin:
         link = self._link
         mode = self._xfer_mode()
         xfer_cancel = lambda: self._xfer_cancel  # noqa: E731
-        progress = self._on_xfer_progress
+        progress = self._relay.progress.emit
+        proto = self.xfer_proto.currentData() or "ymodem"
 
         def work():
             from etools.core.file_xfer import receive_file
 
-            proto = self.xfer_proto.currentData() or "ymodem"
             return receive_file(
                 link.write,
                 link.transfer_read,

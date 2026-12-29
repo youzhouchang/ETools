@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import weakref
 from collections import deque
@@ -9,6 +10,7 @@ from datetime import datetime
 from typing import IO
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
 from etools.core.capture_buffer import KIND_RX, KIND_STATUS, KIND_TX, CaptureBuffer
 from etools.core.hextext import parse_hex_input as parse_hex_input  # noqa: F401
 from etools.i18n import tr
+from etools.ui.styles import CONSOLES
 from etools.ui.widgets.text_style import TextStyler
 
 MAX_VIEW_CHARS = 400_000
@@ -118,11 +121,85 @@ def format_timestamp(mode: str, now: datetime | None = None) -> str:
     return dt.strftime("%H:%M:%S.%f")[:-3] + "  "
 
 
+# Only style the generated columns. Never rewrite log text, offsets or copied bytes.
+_PREFIX = re.compile(
+    r"^((?:\d{4}-\d\d-\d\d )?\d\d:\d\d:\d\d(?:\.\d{3})?  )"
+    r"(?:(RX|TX)(?= |$)( \[[^\]]*\])?)?"
+)
+_OFFSET = re.compile(r"^[0-9A-F]{8}  ")
+
+
+class _TrafficInk(QSyntaxHighlighter):
+    """Incremental formats for newly appended blocks and patched serial tails."""
+
+    def __init__(self, owner):
+        self.owner = weakref.ref(owner)
+        self._key = None
+        self.colors = CONSOLES["dark"]
+        self._custom = False
+        super().__init__(owner.view.document())
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self.refresh)
+        owner.styler.changed.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        owner = self.owner()
+        if owner is None:
+            return
+        view = owner.view
+        style = owner.styler.style
+        base = view.palette().base().color()
+        built_in = any((style.fg, style.bg) == (c.ink, c.base) for c in CONSOLES.values())
+        key = (base.lightness() < 128, bool(style.fg or style.bg) and not built_in)
+        if self._key == key:
+            return
+        self._key = key
+        self._custom = key[1]
+        self.colors = CONSOLES["dark" if key[0] else "light"]
+        self.formats = {}
+        for role, ink in (
+            ("RX", self.colors.rx),
+            ("TX", self.colors.tx),
+            ("meta", self.colors.meta),
+        ):
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(ink))
+            if role != "meta":
+                fmt.setFontWeight(QFont.Bold)
+            self.formats[role] = fmt
+        self.rehighlight()
+        if owner._filter:
+            owner._highlight_filter()
+
+    def highlightBlock(self, text):  # noqa: N802
+        owner = self.owner()
+        if owner is None or self._custom:
+            return
+        if owner._hex_mode and _OFFSET.match(text):
+            self.setFormat(0, 8, self.formats["meta"])
+            return
+        if not owner._show_ts:
+            return
+        match = _PREFIX.match(text)
+        if not match:
+            return
+        self.setFormat(0, match.end(1), self.formats["meta"])
+        if direction := match[2]:
+            self.setFormat(match.start(2), 2, self.formats[direction])
+            if match[3]:
+                self.setFormat(
+                    match.start(3), len(match[3].encode("utf-16-le")) // 2, self.formats["meta"]
+                )
+
+
 class TrafficView(QWidget):
     """RX/TX monitor with hex mode, timestamps, pause, save, filter, stats."""
 
     _open: list[weakref.ReferenceType[TrafficView]] = []
     stats_changed = Signal()
+    packet = Signal(str, str, bytes)  # direction, peer, raw payload
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -310,13 +387,15 @@ class TrafficView(QWidget):
         self.view = QPlainTextEdit()
         self.view.setUndoRedoEnabled(False)
         self.view.setObjectName("logView")
+        self.view.setProperty("ioPane", True)
         self.view.setReadOnly(True)
         self.view.setPlaceholderText(tr("serial.placeholder"))
         self.view.setMinimumHeight(80)
         root.addWidget(self.view, 1)
-        # Right-click font / size / color menu; the eye-care theme is its base sheet.
+        # The local text style takes precedence over theme and eye-care colors.
         self.styler = TextStyler(self.view)
         self._apply_eye_care(self._load_eye_care())
+        self.ink = _TrafficInk(self)
         # Ctrl+S saves the log; Ctrl+F focuses the filter box.
         from PySide6.QtGui import QKeySequence, QShortcut
 
@@ -368,6 +447,8 @@ class TrafficView(QWidget):
         super().changeEvent(event)
         if event.type() == QEvent.Type.StyleChange and hasattr(self, "advanced_host"):
             self._fit_more_panel()
+            if hasattr(self, "ink"):
+                self.ink.refresh_timer.start(0)
 
     def _fit_more_panel(self) -> None:
         """Lock the extra rows to their real height so they cannot slide into the log."""
@@ -521,22 +602,11 @@ class TrafficView(QWidget):
         self.eye_care_check.blockSignals(True)
         self.eye_care_check.setChecked(bool(on))
         self.eye_care_check.blockSignals(False)
-        if on:
-            self.styler.set_base_sheet(
-                "QPlainTextEdit#logView {"
-                " background: #CCE8CF;"
-                " color: #1F3D24;"
-                " border: 1px solid #9BBF9F;"
-                " border-radius: 6px;"
-                ' font-family: "Cascadia Code", "Consolas", "JetBrains Mono", monospace;'
-                " font-size: 11px;"
-                " padding: 6px;"
-                " selection-background-color: #3B9EFF;"
-                " selection-color: #0B1220;"
-                "}"
-            )
-        else:
-            self.styler.set_base_sheet("")
+        self.view.setProperty("eyeCare", bool(on))
+        style = self.view.style()
+        style.unpolish(self.view)
+        style.polish(self.view)
+        self.view.viewport().update()
 
     def _on_auto_log_toggled(self, on: bool) -> None:
         self._close_auto_log()
@@ -608,6 +678,7 @@ class TrafficView(QWidget):
         self._schedule_flush()
 
     def append_rx(self, data: bytes, peer: str = "") -> None:
+        self.packet.emit("RX", peer, data)
         if data:
             self.capture.add(KIND_RX, data, peer)
             self._rx_bytes += len(data)
@@ -621,6 +692,7 @@ class TrafficView(QWidget):
             raw = data.encode("utf-8", errors="replace")
         else:
             raw = data
+        self.packet.emit("TX", peer, raw)
         if raw:
             self.capture.add(KIND_TX, raw, peer)
             self._tx_bytes += len(raw)
@@ -832,8 +904,12 @@ class TrafficView(QWidget):
             chars += len(line)
             if chars >= MAX_VIEW_CHARS:
                 break
-        newest_shown = bool(rendered) and bool(self._records) and self._matches_filter(
-            self._records[-1][0], self._records[-1][2], self._records[-1][1]
+        newest_shown = (
+            bool(rendered)
+            and bool(self._records)
+            and self._matches_filter(
+                self._records[-1][0], self._records[-1][2], self._records[-1][1]
+            )
         )
         self._pending.extend(reversed(rendered))
         self._pending_tail_seq = self._record_seq if newest_shown else -1
@@ -941,14 +1017,14 @@ class TrafficView(QWidget):
         Searches backwards from the end so the cost stays bounded by the match
         cap instead of the document size.
         """
-        from PySide6.QtGui import QColor, QTextCursor
+        from PySide6.QtGui import QTextCursor
         from PySide6.QtWidgets import QTextEdit
 
         needle = self._filter
         if not needle:
             self.view.setExtraSelections([])
             return
-        color = QColor(245, 166, 35, 80)
+        color = QColor(self.ink.colors.match)
         doc = self.view.document()
         cursor = QTextCursor(doc)
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -961,6 +1037,7 @@ class TrafficView(QWidget):
             sel = QTextEdit.ExtraSelection()
             sel.cursor = QTextCursor(cursor)
             sel.format.setBackground(color)
+            sel.format.setForeground(QColor(self.ink.colors.matched))
             extras.append(sel)
             cursor.setPosition(cursor.selectionStart())
         self.view.setExtraSelections(extras)

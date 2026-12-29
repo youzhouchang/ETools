@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,6 +24,7 @@ from etools.core.serial_link import (
     PORT_ERROR,
     PORT_OK,
     PORT_UNKNOWN,
+    PortEntry,
     SerialLink,
     list_serial_ports,
 )
@@ -34,11 +35,13 @@ from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
 from etools.ui.tools.base import LinkToolPage
+from etools.ui.tools.link_controller import LinkState
 from etools.ui.tools.serial_quicksend import SerialQuickSendMixin
 from etools.ui.tools.serial_transfer import SerialTransferMixin
 from etools.ui.tools.serial_worktabs import SerialWorkTabsMixin
+from etools.ui.tools.serial_writer import SerialWriter
 from etools.ui.widgets.send_edit import SendEdit
-from etools.ui.widgets.traffic_view import ENCODINGS, TrafficView, decode_payload, parse_hex_input
+from etools.ui.widgets.traffic_view import ENCODINGS, TrafficView, parse_hex_input
 
 _BAUDS = [
     "1200",
@@ -64,9 +67,16 @@ _CUSTOM_BAUD_MAX = 8
 _HISTORY_MAX = 30
 
 
+def _unique_port(ports, identity: str) -> str:
+    matches = [p.device for p in ports if identity and p.identity == identity]
+    return matches[0] if len(matches) == 1 else ""
+
+
 class _RxRelay(QObject):
     received = Signal(bytes)
-    failed = Signal(str)
+    incoming = Signal(int, bytes)
+    failed = Signal(int, str)
+    progress = Signal(int, int)
 
 
 def _listed_when_free_only(entry) -> bool:
@@ -97,20 +107,34 @@ class SerialPage(
     SerialWorkTabsMixin,
     LinkToolPage,
 ):
+    connection_closed = Signal(str)
     tool_id = "serial"
     tool_title_key = "tool.serial"
 
+    def __init__(self, parent=None, *, session="serial"):
+        self.tool_id = session
+        self.port_claimed = None
+        super().__init__(parent)
+
     def _build(self) -> None:
         self._link = SerialLink()
+        self.writer = SerialWriter(self, self._link, self._record_write)
+        self.writer.failed.connect(self._write_failed)
+        self._ports: dict[str, PortEntry] = {}
+        self._bound = ""
+        self._session_identity = ""
+        self._anonymous_usb = False
         self._open_runner = OpRunner(self)
         self._scan_runner = OpRunner(self)
         self._scan_pending = False
         self._relay = _RxRelay(self)
         self._relay.received.connect(self._on_rx)
+        self._relay.incoming.connect(self._route_rx)
         self._relay.failed.connect(self._on_link_error)
+        self._relay.progress.connect(self._on_xfer_progress)
         self._link.set_handlers(
-            on_rx=self._relay.received.emit,
-            on_error=self._relay.failed.emit,
+            on_rx=lambda data: self._relay.incoming.emit(self._link.epoch, data),
+            on_error=lambda message: self._relay.failed.emit(self._link.epoch, message),
         )
         self._opened = False
         self._user_closed = True
@@ -121,11 +145,11 @@ class SerialPage(
         self._only_free = True
         self._xfer_cancel = False
         self._reconnect_delay_ms = 500
-        self._resume_cyclic = False
+        self._retry_port = ""
+        self._opening_error = ""
         self._trigger = TriggerEngine()
         self._reconfig_timer = QTimer(self)
         self._reconfig_timer.setSingleShot(True)
-        self._reconfig_timer.setInterval(300)
         self._reconfig_timer.timeout.connect(self._apply_live_params)
         self._reconnect_timer = QTimer(self)
         self._reconnect_timer.setSingleShot(True)
@@ -174,14 +198,16 @@ class SerialPage(
         self.flow.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.flow.setMinimumContentsLength(3)
-        # DTR, RTS and the flow-control mode share one row; the row label covers all three.
+        self.flow.setMinimumContentsLength(1)
+        self.flow.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Flow mode, then DTR / RTS. The trailing slot matches the encoding row so
+        # the two combos stay the same width.
+        self._flow_tail = self._check_slot(self.dtr, self.rts)
         ctrl = QHBoxLayout()
         ctrl.setContentsMargins(0, 0, 0, 0)
         ctrl.setSpacing(6)
-        ctrl.addWidget(self.dtr)
-        ctrl.addWidget(self.rts)
         ctrl.addWidget(self.flow, 1)
+        ctrl.addWidget(self._flow_tail)
         wrap = QWidget()
         wrap.setLayout(ctrl)
         self.lbl_ctrl = self.form_row(tr("serial.flow"), wrap)
@@ -190,16 +216,34 @@ class SerialPage(
         for value, label in ENCODINGS:
             self.encoding.addItem(label, value)
         self.encoding.setFixedHeight(28)
-        self.lbl_encoding = self.form_row(tr("mon.encoding"), self.encoding)
-
+        self.encoding.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.encoding.setMinimumContentsLength(1)
         self.auto_reconnect = QCheckBox(tr("serial.auto_reconnect"))
         self.auto_reconnect.setToolTip(tr("serial.auto_reconnect_tip"))
         self.auto_reconnect.setChecked(True)
-        self.lbl_reconnect = self.form_row("", self.auto_reconnect)
+        self._enc_tail = self._check_slot(self.auto_reconnect)
+        enc = QHBoxLayout()
+        enc.setContentsMargins(0, 0, 0, 0)
+        enc.setSpacing(6)
+        enc.addWidget(self.encoding, 1)
+        enc.addWidget(self._enc_tail)
+        enc_wrap = QWidget()
+        enc_wrap.setLayout(enc)
+        self.lbl_encoding = self.form_row(tr("mon.encoding"), enc_wrap)
+        self._match_combo_tails()
 
         self.open_btn = QPushButton()
         self.open_btn.setObjectName("accent")
         self.open_btn.setFixedHeight(32)
+        self.bind_usb = QCheckBox()
+        self.bind_usb.toggled.connect(self._bind_changed)
+        self._active_group_layout.addWidget(self.bind_usb)
+        self.connection_note = QLabel()
+        self.connection_note.setObjectName("connectionNote")
+        self.connection_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.connection_note.setWordWrap(True)
+        self.connection_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self._active_group_layout.addWidget(self.connection_note)
         self.ctx_action(self.open_btn)
 
         self.work_tabs = QTabWidget()
@@ -212,6 +256,7 @@ class SerialPage(
         self.mon_box = mon_box
         mon_lay = mon_box.layout()
         self.traffic = TrafficView()
+        self._link.transfer_tap = self.traffic.packet.emit
         self.view = self.traffic.view  # compatibility alias
 
         send_row = QHBoxLayout()
@@ -359,22 +404,21 @@ class SerialPage(
         self.ymodem_recv_btn.clicked.connect(self._on_ymodem_recv)
         self.xfer_cancel_btn.clicked.connect(self._cancel_transfer)
         self.terminal_view.send_bytes.connect(self._terminal_send)
+        self.terminal_view.reply_bytes.connect(self._terminal_reply)
         self.terminal_break.clicked.connect(self._send_break)
         self.terminal_clear.clicked.connect(self.terminal_view.clear)
-        self.port_combo.about_to_show.connect(lambda: self._refresh_ports(probe=True))
+        self.port_combo.about_to_show.connect(self._refresh_ports_async)
         self.cyclic_check.toggled.connect(self._on_cyclic_toggled)
         self.cyclic_interval.valueChanged.connect(self._on_interval_changed)
         self.script_run.clicked.connect(self._on_script_run)
         self.script_stop.clicked.connect(self._on_script_stop)
         self.preset_import_btn.clicked.connect(self._import_presets)
         self.preset_export_btn.clicked.connect(self._export_presets)
-        self.auto_reconnect.toggled.connect(lambda _c: self.persist_prefs())
+        self.auto_reconnect.toggled.connect(self._auto_reconnect_changed)
         self.preset_shortcuts.toggled.connect(self._on_preset_shortcuts_toggled)
-        for widget in (self.baud, self.data, self.parity, self.stop, self.flow):
-            if isinstance(widget, QComboBox):
-                widget.currentIndexChanged.connect(self._schedule_live_reconfig)
-                if widget.isEditable():
-                    widget.editTextChanged.connect(self._schedule_live_reconfig)
+        # A pause while typing a custom rate must not reopen the port at a partial rate.
+        self.baud.activated.connect(self._schedule_live_reconfig)
+        self.baud.lineEdit().editingFinished.connect(self._schedule_live_reconfig)
 
         self._hotplug = QTimer(self)
         self._hotplug.setInterval(2000)
@@ -382,11 +426,12 @@ class SerialPage(
         self._hotplug.start()
 
         self.retranslate()
-        self._refresh_ports()
+        self._apply_port_list(list_serial_ports())
         self._load_prefs()
+        self._apply_port_list(list(self._ports.values()))
         self.traffic.remember(self.tool_id)
         bind_state(
-            "serial.extra",
+            self.tool_id + ".extra",
             local_echo=self.local_echo,
             xfer_proto=self.xfer_proto,
             xmode=self.xmode_combo,
@@ -409,13 +454,95 @@ class SerialPage(
         self.encoding.currentIndexChanged.connect(self._on_encoding_changed)
         self.rx_mode.currentIndexChanged.connect(self._on_rx_mode_changed)
         self.rx_mode.currentIndexChanged.connect(lambda _i: self.persist_prefs())
-        self.baud.currentTextChanged.connect(lambda _t: self.persist_prefs())
-        self.port_combo.currentIndexChanged.connect(lambda _i: self.persist_prefs())
+        self.baud.currentTextChanged.connect(self._baud_changed)
+        self.port_combo.currentIndexChanged.connect(self._port_changed)
         self.dtr.toggled.connect(lambda _c: self._apply_modem())
         self.rts.toggled.connect(lambda _c: self._apply_modem())
         self.checksum.currentIndexChanged.connect(self._on_checksum_changed)
         self.send_edit.textChanged.connect(self._refresh_checksum_preview)
         self.mode_combo.currentIndexChanged.connect(lambda _i: self._refresh_checksum_preview())
+
+    def _baud_value(self) -> int | None:
+        value = self.baud.currentText().strip()
+        if value.isascii() and value.isdecimal() and len(value) <= 10:
+            baud = int(value)
+            if 0 < baud <= 2_147_483_647:
+                return baud
+        return None
+
+    def _baud_changed(self) -> None:
+        self._reconfig_timer.stop()
+        self._update_connection_note()
+        if self._baud_value() is not None:
+            self.persist_prefs()
+
+    def _port_changed(self) -> None:
+        if self.link.state == LinkState.FAILED:
+            self._opened = False
+        if self._retry_port and self._selected_port() != self._retry_port:
+            self._cancel_reconnect()
+        self._update_connection_note()
+        self.persist_prefs()
+
+    def _auto_reconnect_changed(self, enabled: bool) -> None:
+        if not enabled:
+            self._cancel_reconnect()
+        self._update_connection_note()
+        self.persist_prefs()
+
+    def _bind_changed(self, checked: bool) -> None:
+        port = self._selected_port()
+        identity = self._ports[port].identity if port in self._ports else ""
+        if checked and not _unique_port(self._ports.values(), identity):
+            self.bind_usb.setChecked(False)
+            return
+        self._bound = identity if checked else ""
+        self._cancel_reconnect()
+        self._apply_port_list(list(self._ports.values()))
+        self.persist_prefs()
+
+    def _update_connection_note(self) -> None:
+        port = self._selected_port()
+        valid = self._baud_value() is not None
+        busy = self._open_runner.busy
+        entry = self._ports.get(port)
+        identity = entry.identity if entry else ""
+        target = _unique_port(self._ports.values(), self._bound)
+        mismatch = bool(self._bound and (not target or port != target))
+        unlocked = not (busy or self._opened)
+        self.port_combo.setEnabled(unlocked and not self._bound)
+        self.bind_usb.setEnabled(
+            unlocked and bool(self._bound or _unique_port(self._ports.values(), identity))
+        )
+        self.bind_usb.setText(tr("usb.bound" if self._bound else "usb.bind"))
+        self.bind_usb.setToolTip(self._bound or identity or tr("usb.need_id"))
+        can_open = bool(port and valid) and not self._transferring and not mismatch
+        self.open_btn.setEnabled(not busy and (self._opened or can_open))
+        tone = "idle"
+        if busy:
+            note = tr("status.connecting")
+        elif mismatch:
+            note, tone = tr("usb.wait", identity=self._bound), "waiting"
+        elif not valid:
+            note, tone = tr("serial.invalid_baud"), "error"
+        elif self._opened:
+            note, tone = tr("serial.opened", port=port), "online"
+        elif self._retry_port:
+            note, tone = tr("serial.wait_port", port=self._retry_port), "waiting"
+        elif self.link.state == LinkState.FAILED:
+            note, tone = tr("activity.failed"), "error"
+        elif not port:
+            note = tr("serial.no_device")
+        else:
+            note = tr("serial.ready", port=port)
+        label = self.connection_note
+        label.setText(note)
+        label.setToolTip(self.link.error)
+        if label.property("tone") != tone:
+            label.setProperty("tone", tone)
+            label.style().unpolish(label)
+            label.style().polish(label)
+        self.port_combo.setToolTip(f"{self.port_combo.currentText()}\n{identity}".strip())
 
     def _on_checksum_changed(self, _index: int = 0) -> None:
         self._refresh_checksum_preview()
@@ -478,6 +605,34 @@ class SerialPage(
                 menu.addAction(item, lambda t=item: self.send_edit.setText(t))
         menu.exec(self.history_btn.mapToGlobal(self.history_btn.rect().bottomLeft()))
 
+    @staticmethod
+    def _check_slot(*boxes: QCheckBox) -> QWidget:
+        """A fixed-width home for the checkboxes that follow a combo."""
+        slot = QWidget()
+        lay = QHBoxLayout(slot)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        for box in boxes:
+            lay.addWidget(box)
+        lay.addStretch(1)
+        return slot
+
+    def _match_combo_tails(self) -> None:
+        """Give both trailing slots the wider checkbox width, so the combos match."""
+        for slot in (self._flow_tail, self._enc_tail):
+            slot.setMinimumWidth(0)
+            slot.setMaximumWidth(16777215)
+        width = max(self._flow_tail.sizeHint().width(), self._enc_tail.sizeHint().width())
+        for slot in (self._flow_tail, self._enc_tail):
+            slot.setFixedWidth(width)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange) and hasattr(
+            self, "_enc_tail"
+        ):
+            self._match_combo_tails()
+
     def retranslate(self) -> None:
         self.ctx_params.setTitle(tr("serial.params"))
         self.lbl_port.setText(tr("serial.port"))
@@ -495,7 +650,9 @@ class SerialPage(
         self.rts.setText(tr("serial.rts"))
         self.auto_reconnect.setText(tr("serial.auto_reconnect"))
         self.auto_reconnect.setToolTip(tr("serial.auto_reconnect_tip"))
+        self._match_combo_tails()
         self.open_btn.setText(tr("serial.close") if self._opened else tr("serial.open"))
+        self._update_connection_note()
         self.send_more_toggle.setText(tr("serial.send_options"))
         self.mon_box.setTitle(tr("serial.monitor"))
         self.work_tabs.setTabText(0, tr("serial.monitor"))
@@ -579,15 +736,10 @@ class SerialPage(
         from etools.ui.widgets.modbus_dialog import ModbusDialog
 
         def send(frame: bytes) -> None:
-            if not self._opened:
+            if not self._opened or self._transferring:
                 self.traffic.append_status(tr("serial.cyclic_need_open"))
                 return
-            try:
-                self._link.write(frame)
-            except Exception as exc:  # noqa: BLE001
-                self.traffic.append_status(tr("serial.err", err=str(exc)))
-                return
-            self.traffic.append_tx(frame)
+            self.lua_write(frame)
 
         ModbusDialog(send, self).exec()
 
@@ -614,6 +766,10 @@ class SerialPage(
     def _load_prefs(self) -> None:
         self._loading_prefs = True
         prefs = load_tool_prefs(self.tool_id)
+        self._bound = str(prefs.get("usb_identity") or "")
+        self.bind_usb.blockSignals(True)
+        self.bind_usb.setChecked(bool(self._bound))
+        self.bind_usb.blockSignals(False)
         custom = prefs.get("custom_bauds")
         if isinstance(custom, list):
             self._custom_bauds = [str(x) for x in custom if str(x).strip()][:_CUSTOM_BAUD_MAX]
@@ -697,7 +853,8 @@ class SerialPage(
             self.tool_id,
             {
                 "port": self._selected_port(),
-                "baud": self.baud.currentText(),
+                "usb_identity": self._bound,
+                "baud": str(self._baud_value() or self._link.settings.get("baudrate", 115200)),
                 "custom_bauds": list(self._custom_bauds),
                 "only_free": self._only_free,
                 "databits": self.data.currentText(),
@@ -721,19 +878,17 @@ class SerialPage(
         )
 
     def _hotplug_tick(self) -> None:
-        devices = tuple(e.device for e in list_serial_ports())
-        if devices != self._known_ports:
-            vanished = self._opened and self._selected_port() not in devices
-            self._known_ports = devices
-            self._refresh_ports_async()
-            if vanished:
-                self._handle_unexpected_disconnect(tr("serial.port_lost"))
+        ports = list_serial_ports()
+        if [(e.device, e.usb, e.identity) for e in ports] != [
+            (e.device, e.usb, e.identity) for e in self._ports.values()
+        ]:
+            self._apply_port_list(ports)
         elif (
             not self._opened
             and not self._user_closed
             and self.auto_reconnect.isChecked()
-            and self._selected_port()
-            and self._selected_port() in devices
+            and self._retry_port
+            and self._retry_port in self._ports
             and not self._reconnect_timer.isActive()
         ):
             self._schedule_reconnect(immediate=True)
@@ -787,9 +942,6 @@ class SerialPage(
             widget.setEnabled(enabled)
         self.baud.setEnabled(True)
 
-    def _refresh_ports(self, *, probe: bool = True) -> None:
-        self._apply_port_list(list_serial_ports(probe=probe or self._only_free))
-
     def _refresh_ports_async(self) -> None:
         """Probe ports on a worker: probing opens each port and can take seconds."""
         if self._scan_runner.busy:
@@ -803,18 +955,34 @@ class SerialPage(
                 self._refresh_ports_async()
 
         def fail(_message: str) -> None:
-            self._refresh_ports(probe=False)
+            self.traffic.append_status(tr("serial.err", err=_message))
 
-        self._scan_runner.start(lambda: list_serial_ports(probe=True), done, fail)
+        probe = self._only_free and not (
+            self._opened or self._open_runner.busy or self._retry_port or self._bound
+        )
+        self._scan_runner.start(lambda: list_serial_ports(probe=probe), done, fail)
 
     def _apply_port_list(self, ports) -> None:
         only_free = self._only_free
-        self._known_ports = tuple(e.device for e in ports)
         current_data = self.port_combo.currentData()
+        devices = tuple(e.device for e in ports)
+        changed = self._session_identity and (
+            _unique_port(ports, self._session_identity) != current_data
+        )
+        missing = current_data in self._known_ports and current_data not in devices
+        if self._opened and (missing or changed):
+            self._handle_unexpected_disconnect(tr("serial.port_lost"))
+        self._known_ports = devices
+        self._ports = {entry.device: entry for entry in ports}
+        identity = self._bound or (self._session_identity if self._retry_port else "")
+        if identity and not self._opened and not self._open_runner.busy:
+            current_data = _unique_port(ports, identity)
+            if current_data and self._retry_port:
+                self._retry_port = current_data
         current_text = self.port_combo.currentText()
         self.port_combo.blockSignals(True)
         self.port_combo.clear()
-        active = self._selected_port() if self._opened else ""
+        active = current_data if self._opened else ""
         rows: list[tuple[str, str]] = []
         for entry in ports:
             if entry.device == active:
@@ -831,12 +999,19 @@ class SerialPage(
                 continue
             label = entry.label if not status else f"{entry.label}  [{status}]"
             rows.append((label, entry.device))
+        # Never retarget a live or reconnecting session to the first remaining board.
+        locked = self._opened or self._open_runner.busy
+        pinned = self._retry_port or (current_data if locked else "")
+        if not identity and pinned and not any(device == pinned for _, device in rows):
+            rows.insert(0, (tr("serial.missing", port=pinned), pinned))
         if not rows:
             self.port_combo.addItem("—")
         else:
             for label, device in rows:
                 self.port_combo.addItem(label, device)
-        if current_data:
+        if identity and not current_data:
+            self.port_combo.setCurrentIndex(-1)
+        elif current_data:
             idx = self.port_combo.findData(current_data)
             if idx >= 0:
                 self.port_combo.setCurrentIndex(idx)
@@ -845,6 +1020,7 @@ class SerialPage(
             if idx >= 0:
                 self.port_combo.setCurrentIndex(idx)
         self.port_combo.blockSignals(False)
+        self._update_connection_note()
 
     def _selected_port(self) -> str:
         data = self.port_combo.currentData()
@@ -882,7 +1058,6 @@ class SerialPage(
             return
         if self._opened:
             self._user_closed = True
-            self._resume_cyclic = False
             self._cancel_reconnect()
             self._mark_closed(status=tr("serial.closed"))
             return
@@ -900,12 +1075,27 @@ class SerialPage(
             if not quiet:
                 self.traffic.append_status(tr("serial.open_no_port"))
             return False
-        if self._open_runner.busy:
+        if self._open_runner.busy or self._transferring:
             return False
+        if self.port_claimed and self.port_claimed(self, port):
+            self.traffic.append_status(tr("bench.claimed", port=port))
+            return False
+        baud = self._baud_value()
+        if baud is None:
+            self._update_connection_note()
+            return False
+        entry = self._ports.get(port)
+        expected = self._bound or (self._session_identity if quiet else "")
+        if expected and _unique_port(self._ports.values(), expected) != port:
+            return False
+        if not expected and entry and entry.identity:
+            if _unique_port(self._ports.values(), entry.identity):
+                expected = entry.identity
+        identity_error = tr("usb.changed")
         link = self._link
         params = dict(
             port=port,
-            baudrate=int(self.baud.currentText() or 115200),
+            baudrate=baud,
             bytesize=int(self.data.currentText() or 8),
             parity=self.parity.currentText() or "N",
             stopbits=float(self.stop.currentText() or 1),
@@ -915,35 +1105,59 @@ class SerialPage(
 
         def work():
             # Bluetooth / USB-CDC drivers can block for seconds inside open().
+            if expected and _unique_port(list_serial_ports(), expected) != port:
+                raise RuntimeError(identity_error)
             link.open(**params, dtr=dtr, rts=rts)
+            if expected and _unique_port(list_serial_ports(), expected) != port:
+                link.close()
+                raise RuntimeError(identity_error)
 
         def ok(_result) -> None:
-            self.open_btn.setEnabled(True)
-            if self._user_closed:
+            if self._opening_error:
+                fail(self._opening_error)
+                return
+            self._set_opening(False)
+            if self._user_closed or (quiet and self._retry_port != port):
                 link.close()
+                self._opened = False
                 self.open_btn.setText(tr("serial.open"))
                 if on_done:
                     on_done(False)
                 return
+            self._session_identity = expected
+            self._anonymous_usb = bool(entry and entry.usb and not expected)
             self._on_port_opened(port)
             if on_done:
                 on_done(True)
 
         def fail(message: str) -> None:
             link.close()
-            self.open_btn.setEnabled(True)
+            self.link.transition(LinkState.RETRY if self._retry_port else LinkState.FAILED, message)
+            self._set_opening(False)
             self.open_btn.setText(tr("serial.open"))
             if not quiet:
                 self.traffic.append_status(tr("serial.err", err=message))
             if on_done:
                 on_done(False)
 
-        self.open_btn.setEnabled(False)
+        if not self._open_runner.start(work, ok, fail):
+            return False
+        self._opening_error = ""
+        self.link.transition(LinkState.OPENING)
+        self._set_opening(True)
         self.open_btn.setText(tr("status.connecting"))
-        return self._open_runner.start(work, ok, fail)
+        return True
+
+    def _set_opening(self, opening: bool) -> None:
+        self._set_params_enabled(not opening)
+        for widget in (self.baud, self.dtr, self.rts):
+            widget.setEnabled(not opening)
+        self._update_connection_note()
 
     def _on_port_opened(self, port: str) -> None:
         self._opened = True
+        self._cancel_reconnect()
+        self._update_connection_note()
         self._user_closed = False
         self._reconnect_delay_ms = 500
         self._trigger.reset_runtime()
@@ -954,41 +1168,58 @@ class SerialPage(
         self._repaint_btn()
         self.traffic.append_status(tr("serial.opened", port=port))
         self.notify_state()
-        if self._resume_cyclic:
-            self._resume_cyclic = False
-            self.cyclic_check.blockSignals(True)
-            self.cyclic_check.setChecked(True)
-            self.cyclic_check.blockSignals(False)
-            self._on_cyclic_toggled(True)
 
-    def _mark_closed(self, *, status: str | None = None, keep_cyclic: bool = False) -> None:
+    def connection_key(self):
+        """Identity of this specific open handle, even when the OS reuses its name."""
+        if not self._opened:
+            return None
+        return (self._selected_port(), self._link, self._link.epoch, self._session_identity)
+
+    def _mark_closed(self, *, status: str | None = None) -> None:
         self._reconfig_timer.stop()
-        if keep_cyclic and self.cyclic_check.isChecked():
-            self._resume_cyclic = True
+        self._cancel_transfer()
         self._stop_cyclic()
         if self._script_running:
             self._on_script_stop()
+        self.writer.cancel()
         self._link.close()
         self._opened = False
+        self.connection_closed.emit(self.tool_id)
         self._set_send_enabled(False)
         self._set_params_enabled(True)
+        self._update_connection_note()
         self.open_btn.setText(tr("serial.open"))
         self._repaint_btn()
         if status:
             self.traffic.append_status(status)
 
     def _handle_unexpected_disconnect(self, reason: str) -> None:
+        if not self._opened:
+            return
         self._user_closed = False
-        self._mark_closed(status=reason, keep_cyclic=True)
-        if self.auto_reconnect.isChecked():
+        retry = self.auto_reconnect.isChecked() and not self._anonymous_usb
+        self._retry_port = self._selected_port() if retry else ""
+        self._mark_closed(status=reason)
+        self.link.transition(LinkState.RETRY if retry else LinkState.FAILED, reason)
+        self._update_connection_note()
+        if self._anonymous_usb and self.auto_reconnect.isChecked():
+            self.traffic.append_status(tr("usb.need_id"))
+        if retry:
             self.traffic.append_status(tr("serial.reconnect_pending"))
             self._schedule_reconnect()
 
     def _cancel_reconnect(self) -> None:
         self._reconnect_timer.stop()
+        self._retry_port = ""
+        if self.link.state == LinkState.RETRY:
+            self._opened = False
+
+    def stop_retry(self) -> None:
+        self._cancel_reconnect()
+        self._update_connection_note()
 
     def _schedule_reconnect(self, *, immediate: bool = False) -> None:
-        if self._user_closed or not self.auto_reconnect.isChecked() or self._opened:
+        if not self._retry_port or self._user_closed or self._opened:
             return
         delay = 0 if immediate else max(100, int(self._reconnect_delay_ms))
         self._reconnect_timer.start(delay)
@@ -1001,11 +1232,22 @@ class SerialPage(
             or self._open_runner.busy
         ):
             return
-        port = self._selected_port()
-        if not port:
+        if not self._retry_port:
             return
-        devices = {e.device for e in list_serial_ports()}
-        if port not in devices:
+        ports = list_serial_ports()
+        if self._session_identity:
+            self._apply_port_list(ports)
+        elif any(p.device == self._retry_port and p.usb for p in ports):
+            # A formerly non-USB name is now occupied by an unrelated USB device.
+            self.stop_retry()
+            self.traffic.append_status(tr("usb.changed"))
+            return
+        port = self._retry_port
+        if (
+            port != self._selected_port()
+            or port not in {e.device for e in ports}
+            or self._transferring
+        ):
             self._schedule_reconnect()
             return
         self.traffic.append_status(tr("serial.reconnect_try", port=port))
@@ -1013,6 +1255,8 @@ class SerialPage(
         def finished(ok: bool) -> None:
             if ok:
                 self.traffic.append_status(tr("serial.reconnect_ok", port=port))
+                return
+            if not self._retry_port:
                 return
             self._reconnect_delay_ms = min(8000, max(500, self._reconnect_delay_ms * 2))
             self.traffic.append_status(tr("serial.reconnect_wait", ms=self._reconnect_delay_ms))
@@ -1023,21 +1267,19 @@ class SerialPage(
     def _schedule_live_reconfig(self, *_args) -> None:
         if not self._opened:
             return
-        self._reconfig_timer.start()
+        self._reconfig_timer.start(0)
 
     def _apply_live_params(self) -> None:
         if not self._opened:
             return
+        baud = self._baud_value()
+        if baud is None or baud == self._link.settings.get("baudrate"):
+            return
         try:
-            self._link.reconfigure(
-                baudrate=int(self.baud.currentText() or 115200),
-                bytesize=int(self.data.currentText() or 8),
-                parity=self.parity.currentText() or "N",
-                stopbits=float(self.stop.currentText() or 1),
-                flow_control=str(self.flow.currentData() or "none"),
-            )
-            self._link.set_dtr(self.dtr.isChecked())
-            self._link.set_rts(self.rts.isChecked())
+            if self.writer.pending:
+                self._reconfig_timer.start(100)
+                return
+            self._link.set_baudrate(baud)
             self._remember_baud(self.baud.currentText())
             self.traffic.append_status(
                 tr(
@@ -1070,17 +1312,13 @@ class SerialPage(
     def _send_payload(
         self, text: str, *, record_history: bool = False, force_hex: bool = False
     ) -> bool:
-        if not text or not self._opened:
+        if not text or not self._opened or self._transferring:
             return False
         data = self._encode_payload(text, force_hex=force_hex)
         if data is None:
             return False
-        try:
-            self._link.write(data)
-        except Exception as exc:  # noqa: BLE001
-            self.traffic.append_status(tr("serial.err", err=str(exc)))
+        if not self.lua_write(data):
             return False
-        self.traffic.append_tx(data)
         if record_history:
             if text not in self._history:
                 self._history.append(text)
@@ -1095,6 +1333,10 @@ class SerialPage(
         if self._send_payload(text, record_history=True):
             self.send_edit.clear()
 
+    def _route_rx(self, epoch: int, data: bytes) -> None:
+        if epoch == self._link.epoch:
+            self._relay.received.emit(data)
+
     def _on_rx(self, data: bytes) -> None:
         self._script_rx.extend(data)
         if len(self._script_rx) > 65536:
@@ -1107,13 +1349,13 @@ class SerialPage(
             from etools.core.frame_hub import frame_hub
 
             frame_hub.configure(
-                "serial",
+                self.tool_id,
                 self.studio.parse_mode_name(),
                 self.studio.names.text(),
                 self.studio.hex_template_text(),
             )
             if frames:
-                frame_hub.publish_frames("serial", frames)
+                frame_hub.publish_frames(self.tool_id, frames)
         for hit in self._trigger.feed(data, encoding=self._encoding_name()):
             ok = self._send_payload(
                 hit.rule.reply,
@@ -1127,7 +1369,7 @@ class SerialPage(
                     ok=tr("serial.trigger_sent") if ok else tr("serial.trigger_send_fail"),
                 )
             )
-        self._terminal_write(decode_payload(data, self._encoding_name()))
+        self._terminal_write(data)
 
     # -- Lua / bridge helpers ------------------------------------------
 
@@ -1137,16 +1379,27 @@ class SerialPage(
     def lua_send_text(self, text: str, force_hex: bool = False) -> bool:
         return self._send_payload(text, record_history=True, force_hex=force_hex)
 
-    def lua_write(self, raw: bytes) -> bool:
-        if not self._opened:
-            return False
+    def _record_write(self, data: bytes, echo: bool) -> int:
+        self.traffic.append_tx(data)
+        if echo:
+            self._terminal_write(data)
+        return self.traffic.capture.last_seq
+
+    def _write_failed(self, error: str) -> None:
+        self._handle_unexpected_disconnect(tr("serial.err", err=error))
+
+    def enqueue_write(self, data: bytes, *, echo: bool = False):
+        if not self._opened or self._transferring:
+            return None
         try:
-            self._link.write(bytes(raw))
-            self.traffic.append_tx(bytes(raw))
-            return True
-        except Exception as exc:  # noqa: BLE001
-            self.traffic.append_status(tr("serial.err", err=str(exc)))
-            return False
+            return self.writer.submit(data, echo=echo)
+        except BufferError:
+            self._stop_cyclic()
+            self.traffic.append_status(tr("usb.queue_full"))
+            return None
+
+    def lua_write(self, raw: bytes) -> bool:
+        return self.enqueue_write(raw) is not None
 
     def _reveal_plot(self) -> None:
         """Open the plot the first time a script draws. Later frames stay put."""
@@ -1179,7 +1432,7 @@ class SerialPage(
         if frames:
             from etools.core.frame_hub import frame_hub
 
-            frame_hub.publish_frames("serial", frames)
+            frame_hub.publish_frames(self.tool_id, frames)
         return len(frames)
 
     def lua_take_rx(self, max_bytes: int = 4096) -> bytes:
@@ -1207,10 +1460,17 @@ class SerialPage(
     def _on_rx_mode_changed(self, _index: int = 0) -> None:
         self.traffic.set_display_mode(str(self.rx_mode.currentData() or "ascii"))
 
-    def _on_link_error(self, message: str) -> None:
+    def _on_link_error(self, epoch: int, message: str) -> None:
+        if epoch != self._link.epoch:
+            return
+        if self._open_runner.busy:
+            # The reader can fail before the queued open completion reaches Qt.
+            self._opening_error = message
+            return
         self._handle_unexpected_disconnect(tr("serial.err", err=message))
 
     def shutdown(self) -> None:
+        self.writer.cancel()
         self.traffic.shutdown()
         self._hotplug.stop()
         self._cancel_reconnect()
@@ -1237,6 +1497,8 @@ class SerialPage(
         info = {
             "open": bool(self._opened),
             "opening": bool(self._open_runner.busy),
+            "usb_binding": self._bound,
+            "tx_pending_bytes": self.writer.size,
             "port": self._selected_port(),
             "baudrate": self.baud.currentText(),
             "databits": self.data.currentText(),
@@ -1267,8 +1529,12 @@ class SerialPage(
         """Fill the parameter widgets and start opening. Returns an error or ``""``."""
         if self._opened:
             return "serial port is already open; close it first"
-        if self._open_runner.busy:
-            return "serial port is still opening"
+        if not 0 < int(baudrate) <= 2_147_483_647:
+            return "invalid baud rate"
+        if self._open_runner.busy or self._transferring:
+            return "serial port is busy"
+        if self._bound and _unique_port(list_serial_ports(), self._bound) != port:
+            return tr("usb.changed")
         idx = self.port_combo.findData(port)
         if idx < 0:
             self.port_combo.addItem(port, port)

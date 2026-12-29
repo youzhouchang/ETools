@@ -60,6 +60,17 @@ class PortEntry:
     debug_probe: bool = False
     #: A USB serial adapter or CDC device (ttyACM / ttyUSB), as opposed to a legacy ttyS.
     usb: bool = False
+    vid: int | None = None
+    pid: int | None = None
+    serial_number: str = ""
+    interface: str = ""
+
+    @property
+    def identity(self) -> str:
+        """Never treat a location or a VID/PID pair alone as a device identity."""
+        if self.vid is None or self.pid is None or not self.serial_number.strip():
+            return ""
+        return f"{self.vid:04X}:{self.pid:04X} / {self.serial_number.strip()} / {self.interface}"
 
     @property
     def label(self) -> str:
@@ -152,7 +163,12 @@ def list_serial_ports(*, probe: bool = False) -> list[PortEntry]:
                 status, detail = probe_port(device)
             hwid = str(getattr(p, "hwid", "") or "")
             is_usb = getattr(p, "vid", None) is not None or hwid.upper().startswith("USB")
-            found[device] = PortEntry(device, desc, status, detail, on_probe, is_usb)
+            found[device] = PortEntry(
+                device, desc, status, detail, on_probe, is_usb,
+                getattr(p, "vid", None), getattr(p, "pid", None),
+                str(getattr(p, "serial_number", "") or ""),
+                str(getattr(p, "interface", "") or ""),
+            )
     except ImportError:
         pass
 
@@ -238,6 +254,7 @@ class SerialLink:
         self._on_rx: Callable[[bytes], None] | None = None
         self._on_error: Callable[[str], None] | None = None
         self._transfer_q: queue.Queue[bytes] | None = None
+        self.transfer_tap: Callable[[str, str, bytes], None] | None = None
         self._epoch = 0
         self._port = ""
         self._settings: dict[str, Any] = {}
@@ -335,6 +352,7 @@ class SerialLink:
         ser.rtscts = flow == "hardware"
         ser.dsrdtr = False
         ser.timeout = 0.05
+        ser.write_timeout = 2.0
         for name, level in (("dtr", dtr), ("rts", rts)):
             if level is None:
                 continue
@@ -379,11 +397,29 @@ class SerialLink:
             rts=current.get("rts"),
         )
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, epoch: int | None = None) -> None:
+        # Capture the handle first. A late write can never use a replacement port.
+        ser = self._ser
+        if ser is None or (epoch is not None and epoch != self._epoch):
+            raise RuntimeError("serial session closed")
+        # Bound each driver write, including low baud rates with hardware flow control.
+        chunk = max(1, min(4096, int(ser.baudrate) // 12))
+        for start in range(0, len(data), chunk):
+            if ser is not self._ser or self._stop.is_set():
+                raise RuntimeError("serial session closed")
+            piece = data[start : start + chunk]
+            written = ser.write(piece)
+            if self._transfer_q is not None and self.transfer_tap and written:
+                self.transfer_tap("TX", self._port, piece[:written])
+            if written != len(piece):
+                raise OSError("short serial write")
+
+    def set_baudrate(self, value: int) -> None:
+        """Apply a live rate without closing and reopening a possibly reassigned port."""
         if not self.is_open:
             raise RuntimeError("serial not open")
-        self._ser.write(data)
-        self._ser.flush()
+        self._ser.baudrate = value
+        self._settings["baudrate"] = value
 
     def send_break(self, duration: float = 0.25) -> None:
         """Assert the serial BREAK condition briefly (as in minicom Ctrl-A F)."""
@@ -417,6 +453,11 @@ class SerialLink:
     def close(self) -> None:
         self._stop.set()
         self._epoch += 1
+        if self._ser is not None:
+            try:
+                self._ser.cancel_write()
+            except (AttributeError, OSError, NotImplementedError):
+                pass
         reader, self._reader = self._reader, None
         if reader is not None and reader.is_alive():
             reader.join(timeout=1.0)
@@ -448,6 +489,8 @@ class SerialLink:
                     break
                 q = self._transfer_q
                 if q is not None:
+                    if self.transfer_tap:
+                        self.transfer_tap("RX", self._port, data)
                     q.put(data)
                     continue
                 if self._on_rx:

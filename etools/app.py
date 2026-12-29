@@ -88,7 +88,7 @@ def main() -> int:
         from etools.config import get_config
         from etools.logger import setup_logging
         from etools.ui.main_window import MainWindow
-        from etools.ui.styles import build_stylesheet
+        from etools.ui.styles import apply_stylesheet, build_stylesheet
     except Exception as exc:
         traceback.print_exc()
         _show_fatal(
@@ -129,7 +129,7 @@ def main() -> int:
         elif sys.platform.startswith("linux"):
             font = QFont("Noto Sans", 10)
         app.setFont(font)
-        app.setStyleSheet(build_stylesheet(get_config().theme))
+        apply_stylesheet(app, build_stylesheet(get_config().theme))
 
         window = MainWindow()
         window.show()

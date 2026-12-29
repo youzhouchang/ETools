@@ -60,7 +60,12 @@ jobs:
         run: |
           python -m pip install -U pip
           python -m pip install -e ".[dev]"
+          python -m pip check
           python -m pytest -q
+          python -m pip wheel --no-deps . --wheel-dir /tmp/etools-wheel
+          python -m pip install --no-deps --force-reinstall /tmp/etools-wheel/*.whl
+          cd /tmp
+          python -c "from etools.ui.guide_doc import guide_path,load_guide; assert load_guide() and (guide_path().parent/'examples'/'bench.proto').is_file()"
 
   build-windows:
     name: Build Windows
@@ -81,8 +86,8 @@ jobs:
         run: |
           $ver = "${{ needs.prepare.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist/upload | Out-Null
-          Copy-Item "dist/release/ETools-portable-$ver-win64.zip" dist/upload/ -ErrorAction SilentlyContinue
-          Copy-Item "dist/release/ETools-setup-$ver-win64.exe" dist/upload/ -ErrorAction SilentlyContinue
+          Copy-Item "dist/release/ETools-portable-$ver-win64.zip" dist/upload/ -ErrorAction Stop
+          Copy-Item "dist/release/ETools-setup-$ver-win64.exe" dist/upload/ -ErrorAction Stop
           Get-ChildItem dist/upload | Format-Table Name, Length
       - uses: actions/upload-artifact@v7
         with:
@@ -209,7 +214,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release create "v${VER}" \
+          set -euo pipefail
+          flags=()
+          if [[ "$VER" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "v${VER}" "${flags[@]}" \
             --title "ETools v${VER}" \
             --notes-file dist/release-notes.md \
             dist/assets/* \

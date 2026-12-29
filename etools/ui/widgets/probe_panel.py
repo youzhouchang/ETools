@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QPushButton, QSizePolicy, QSpinBox, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QWidget,
+)
 
 from etools.config import get_config
 from etools.core.models import (
@@ -33,14 +42,19 @@ class ProbePanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ProbePanelHost")
-        self.setStyleSheet(
-            "QFrame#ProbePanelHost { border: none; background: transparent; }"
-        )
+        self.setStyleSheet("QFrame#ProbePanelHost { border: none; background: transparent; }")
         self._probes: list[ProbeInfo] = []
         self._connected = False
         self._form = embed_form(self, "probe_panel")
         self._form.setObjectName("panel")
         self._bind()
+        self.bound_uid = str(get_config().extra.get("bound_probe_uid") or "")
+        self.pin_probe = QCheckBox(tr("usb.probe"))
+        self.pin_probe.setChecked(bool(self.bound_uid))
+        self.pin_probe.setEnabled(bool(self.bound_uid))
+        self.pin_probe.setToolTip(self.bound_uid)
+        self._form.layout().insertWidget(2, self.pin_probe)
+        self.pin_probe.toggled.connect(self._pin_changed)
         self._populate()
         self._wire()
 
@@ -154,12 +168,35 @@ class ProbePanel(QFrame):
         self.protocol_combo.setFixedHeight(28)
         self.reset_combo.setFixedHeight(28)
         self.freq_spin.setFixedHeight(28)
-        self.freq_spin.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        self.freq_spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.freq_spin.setMinimumWidth(0)
 
+    def _pin_changed(self, checked: bool) -> None:
+        uid = getattr(self.probe_combo.currentData(), "unique_id", "")
+        if checked and (not uid or self.probe_ids().count(uid) != 1):
+            self.pin_probe.setChecked(False)
+            return
+        self.bound_uid = uid if checked else ""
+        get_config().extra["bound_probe_uid"] = self.bound_uid
+        request_save()
+        self.set_probes(self._probes)
+
+    def _update_pin(self) -> None:
+        uid = getattr(self.probe_combo.currentData(), "unique_id", "")
+        unique = bool(uid and self.probe_ids().count(uid) == 1)
+        self.pin_probe.setEnabled(not self._connected and bool(self.bound_uid or unique))
+        self.pin_probe.setToolTip(self.bound_uid or uid)
+        self.probe_combo.setEnabled(
+            not self._connected and bool(self._probes) and not self.bound_uid
+        )
+        if not self._connected and self.bound_uid:
+            matched = unique and uid == self.bound_uid
+            self.connect_btn.setEnabled(matched)
+            if not matched:
+                self.detail_label.setText(tr("usb.wait", identity=self.bound_uid))
+
     def retranslate(self) -> None:
+        self.pin_probe.setText(tr("usb.probe"))
         f = self._form
         for obj_name, key in (
             ("lblProbe", "probe.probe"),
@@ -182,6 +219,7 @@ class ProbePanel(QFrame):
 
     def _wire(self) -> None:
         self.connect_btn.clicked.connect(self._on_toggle)
+        self.probe_combo.currentIndexChanged.connect(self._update_pin)
         # Remember the knobs as soon as they change, not only after a successful connect.
         for combo in (
             self.target_combo,
@@ -245,9 +283,11 @@ class ProbePanel(QFrame):
         if self.probe_combo.currentData() is not None:
             prev_uid = getattr(self.probe_combo.currentData(), "unique_id", "") or ""
         # First scan after launch: fall back to the probe used last time.
-        prev_uid = prev_uid or get_config().last_probe_uid
+        prev_uid = self.bound_uid or prev_uid or get_config().last_probe_uid
 
         self._probes = list(probes)
+        if not self._connected:
+            self.detail_label.clear()
         if not probes:
             self.probe_combo.blockSignals(True)
             self.probe_combo.clear()
@@ -256,6 +296,7 @@ class ProbePanel(QFrame):
             self.probe_combo.setEnabled(False)
             if not self._connected:
                 self.connect_btn.setEnabled(False)
+            self._update_pin()
             return
 
         self.probe_combo.blockSignals(True)
@@ -265,11 +306,14 @@ class ProbePanel(QFrame):
             self.probe_combo.addItem(p.display_name, p)
             if p.unique_id and p.unique_id == prev_uid:
                 restore = i
+        if self.bound_uid and self.probe_ids().count(self.bound_uid) != 1:
+            restore = -1
         self.probe_combo.setCurrentIndex(restore)
         self.probe_combo.blockSignals(False)
         self.probe_combo.setEnabled(not self._connected)
         if not self._connected:
             self.connect_btn.setEnabled(True)
+        self._update_pin()
 
     def set_connected(self, connected: bool, detail: str = "") -> None:
         self._connected = connected
@@ -295,6 +339,7 @@ class ProbePanel(QFrame):
             self.status_label.setObjectName("statusWarn")
             self.detail_label.setText("")
             self.connect_btn.setEnabled(bool(self._probes))
+        self._update_pin()
         self._repolish(self.connect_btn)
         self._repolish(self.status_label)
 
@@ -313,6 +358,7 @@ class ProbePanel(QFrame):
         self.status_label.setText(tr("probe.status_fail"))
         self.status_label.setObjectName("statusErr")
         self.detail_label.setText(message)
+        self._update_pin()
         self._repolish(self.connect_btn)
         self._repolish(self.status_label)
 
@@ -324,6 +370,8 @@ class ProbePanel(QFrame):
         self._repolish(self.status_label)
 
     def set_connecting(self) -> None:
+        self.pin_probe.setEnabled(False)
+        self.probe_combo.setEnabled(False)
         self.status_label.setText(tr("probe.status_busy"))
         self.status_label.setObjectName("statusWarn")
         self.connect_btn.setEnabled(False)
@@ -394,6 +442,8 @@ class ProbePanel(QFrame):
 
     def select_probe(self, unique_id: str) -> None:
         """Select the probe with *unique_id* when it is in the list."""
+        if self.bound_uid and unique_id != self.bound_uid:
+            return
         for i in range(self.probe_combo.count()):
             data = self.probe_combo.itemData(i)
             if isinstance(data, ProbeInfo) and data.unique_id == unique_id:

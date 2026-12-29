@@ -303,12 +303,16 @@ class PyOCDDriver(ProbeDriver):
                     blocking=False,
                     return_first=True,
                     unique_id=probe.unique_id or None,
-                    auto_open=True,
+                    auto_open=False,
                     options=options,
                 )
                 if session is None:
                     failure = ("No matching probe found (device unplugged?)", None)
                 else:
+                    actual = getattr(getattr(session, "probe", None), "unique_id", None)
+                    if actual is not None and probe.unique_id and str(actual) != probe.unique_id:
+                        self._close_quietly(session)
+                        return None, (tr("usb.changed"), None)
                     if not session.is_open:
                         session.open()
                     return session, None

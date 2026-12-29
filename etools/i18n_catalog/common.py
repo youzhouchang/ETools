@@ -6,7 +6,7 @@ ZH = {
         "勾选后，本次连接的密码会保存在本机配置目录的 secrets.json（仅当前用户可读）。\n"
         "它不会进入导出的配置或项目文件。取消勾选会立即删除已保存的密码。"
     ),
-    "menu.file": "文件(&F)",
+    "menu.start": "开始(&S)",
     "menu.firmware": "固件(&W)",
     "menu.view": "视图(&V)",
     "menu.help": "帮助(&H)",
@@ -284,7 +284,7 @@ EN = {
         "(readable by your user only).\n"
         "It never goes into exported settings or project files. Unticking deletes it now."
     ),
-    "menu.file": "&File",
+    "menu.start": "&Start",
     "menu.firmware": "Firm&ware",
     "menu.view": "&View",
     "menu.help": "&Help",

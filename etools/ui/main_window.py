@@ -20,13 +20,14 @@ from etools.core.operations import FlashService
 from etools.core.pyocd_driver import PyOCDDriver
 from etools.i18n import set_language, tr
 from etools.logger import get_logger
+from etools.ui.activity import ActivityCenter
 from etools.ui.icons import app_icon, refresh_icons, set_action_icon
 from etools.ui.mcp_service import McpService
 from etools.ui.persist import flush as flush_ui_state
 from etools.ui.persist import load_value, store_value
 from etools.ui.runtime import OpRunner, SignalRelay, TaskManager
 from etools.ui.shell import ToolShell
-from etools.ui.styles import apply_combo_style, build_stylesheet, get_theme
+from etools.ui.styles import apply_combo_style, apply_stylesheet, build_stylesheet, get_theme
 from etools.ui.tools import (
     CanPage,
     DashboardPage,
@@ -245,8 +246,23 @@ class MainWindow(QMainWindow):
         self.traffic_badge.set_tip(tr("status.stats_tip"))
         self.traffic_badge.clear_btn.clicked.connect(self._clear_traffic_stats)
         self.statusBar().addPermanentWidget(self.traffic_badge)
-        self.task_badge = QLabel()
-        self.task_badge.setObjectName("statusTask")
+        self.activity = ActivityCenter(self)
+        from etools.ui.widgets.serial_fleet import SerialFleet
+
+        self.fleet = SerialFleet(self)
+        from etools.core.project_profiles import validate_workspace
+
+        try:
+            validate_workspace(get_config().extra.get("workspace", {}))
+        except ValueError:
+            get_config().extra["workspace"] = {}
+            log.warning("Ignored invalid workspace settings")
+        self._restore_trigger(get_config().extra.get("workspace", {}))
+        self.fleet.restore(get_config().extra.get("workspace", {}).get("ports", {}))
+        self.task_badge = QPushButton()
+        self.task_badge.setToolTip(tr("activity.title"))
+        self.task_badge.clicked.connect(lambda: self._show_activity(1))
+        self.task_badge.setObjectName("ghost")
         self.statusBar().addPermanentWidget(self.task_badge)
         self._refresh_task_summary()
         self.statusBar().setSizeGripEnabled(True)
@@ -284,6 +300,7 @@ class MainWindow(QMainWindow):
         return f"{n} B"
 
     def _refresh_status_bar(self) -> None:
+        self._refresh_task_summary()
         for key, action in getattr(self, "_flash_menu_actions", {}).items():
             control = getattr(self.flash_panel, key + "_btn", None)
             if control is not None:
@@ -292,7 +309,7 @@ class MainWindow(QMainWindow):
         text, kind = tr("status.link_idle"), "warn"
         if page is not None:
             try:
-                text, kind = page.link_status()
+                text, kind = self.activity.badge(self.shell.current_tool)
             except Exception:  # noqa: BLE001 — status bar must never crash
                 pass
         self._set_link_badge(text, kind)
@@ -329,8 +346,9 @@ class MainWindow(QMainWindow):
         self._refresh_status_bar()
 
     def _refresh_task_summary(self, *_args) -> None:
-        running = sum(1 for info in self.task_manager._tasks.values() if info.runner.busy)
-        self.task_badge.setText(tr("task.running", n=running) if running else tr("task.none"))
+        running = len(self.activity.tasks())
+        text = tr("task.running", n=running) if running else tr("task.none")
+        self.task_badge.setText(("● REC  " if self.activity.recorder else "") + text)
 
     def _on_tool_changed(self, tool_id: str) -> None:
         key = f"tool.{tool_id}"
@@ -338,6 +356,106 @@ class MainWindow(QMainWindow):
         self.tool_badge.setText(label)
         self._sync_menus(tool_id)
         self.setWindowTitle(f"{__app_name__}  ·  {label}")
+
+    def _restore_trigger(self, ws):
+        self.script_page.svc.host.protobuf_schema = ws.get("schema", "")
+        from etools.core.proto_codec import DETEX_LAYOUT
+        from etools.core.transactions import Transactions
+
+        self.activity.pairs = Transactions(ws.get("request_timeout", 500))
+        self.activity._values.clear()
+        self.activity.set_layout()
+        if ws.get("layout") and ws["layout"] != DETEX_LAYOUT:
+            from etools.core.proto_codec import message_class
+            from etools.core.protocol_lab import WireDecoder
+
+            options = (
+                ws["layout"],
+                ws.get("algo", "none"),
+                ws.get("skip", 0),
+                ws.get("reverse", False),
+            )
+            try:
+                WireDecoder(*options)
+                cls = (
+                    message_class(ws.get("schema", ""), ws.get("message", ""))
+                    if "pb[" in ws["layout"]
+                    else None
+                )
+                self.activity.set_layout(options, cls)
+            except ValueError:
+                log.warning("Protocol layout unavailable")
+        if ws.get("layout") == DETEX_LAYOUT and ws.get("schema"):
+            try:
+                self.activity.pairs.configure(ws["schema"])
+            except ValueError:
+                log.warning("DeteXLight schema unavailable")
+        self.activity.timeline.trigger = None
+        if ws.get("trigger"):
+            self.activity.timeline.trigger = (
+                ws.get("src", ""),
+                ws.get("direction", ""),
+                bytes.fromhex(ws["trigger"]),
+                ws.get("label", "") or tr("lab.trigger"),
+            )
+
+    def _save_workspace(self):
+        cfg = get_config()
+        ws = dict(cfg.extra.get("workspace", {}))
+        dialog = getattr(self, "_activity_dialog", None)
+        if dialog is not None:
+            ws.update(dialog.workspace())
+        studio = self.serial_page.studio
+        ws.update(
+            ports=self.fleet.snapshot(),
+            tool=self.shell.current_tool,
+            rail=self.shell._rail_collapsed,
+            tab=self.serial_page.work_tabs.currentIndex(),
+            plot_mode=studio.parse_mode_name(),
+            plot_names=studio.names.text(),
+            plot_hex=studio.hex_template_text(),
+            plot_view=studio.view_mode.currentData(),
+        )
+        cfg.extra["workspace"] = ws
+
+    def _apply_workspace(self, ws):
+        self._restore_trigger(ws)
+        self.fleet.restore(ws.get("ports", {}))
+        self.activity.timeline.clear()
+        panel = self.probe_panel
+        panel.bound_uid = get_config().extra.get("bound_probe_uid", "")
+        blocker = QSignalBlocker(panel.pin_probe)
+        panel.pin_probe.setChecked(bool(panel.bound_uid))
+        del blocker
+        panel.set_probes(panel._probes)
+        serial = self.serial_page
+        serial._apply_port_list(list(serial._ports.values()))
+        serial.work_tabs.setCurrentIndex(ws.get("tab", 0))
+        studio = serial.studio
+        studio._parser.reset()
+        studio.plot.clear()
+        studio.names.setText(ws.get("plot_names", ""))
+        studio.hex_template.setText(ws.get("plot_hex", ""))
+        for combo, key in ((studio.view_mode, "plot_view"), (studio.parse_mode, "plot_mode")):
+            combo.setCurrentIndex(max(0, combo.findData(ws.get(key, ""))))
+        if ws.get("tool") in self.shell.tool_keys:
+            self.shell.set_current_tool(ws["tool"])
+        self.shell.set_rail_collapsed(ws.get("rail", False))
+        dialog = getattr(self, "_activity_dialog", None)
+        if dialog:
+            dialog.restore(ws)
+
+    def _show_activity(self, tab: int = 0) -> None:
+        from etools.ui.widgets.activity_dialog import ActivityDialog
+
+        dialog = getattr(self, "_activity_dialog", None)
+        if dialog is None:
+            dialog = self._activity_dialog = ActivityDialog(self)
+            dialog.restore(get_config().extra.get("workspace", {}))
+        dialog.tabs.setCurrentIndex(tab)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _build_menu(self) -> None:
         """Application menu bar only — tool actions live on each tool toolbar."""
@@ -355,19 +473,21 @@ class MainWindow(QMainWindow):
         mb.setNativeMenuBar(False)
         mb.clear()
 
-        m_file = mb.addMenu(tr("menu.file"))
+        m_start = mb.addMenu(tr("menu.start"))
         a_open = act(tr("act.open"), "open", "Ctrl+O")
         a_settings = act(tr("act.settings"), "devices", "Ctrl+Shift+S")
         a_quit = act(tr("act.quit"), "quit", "Ctrl+Q")
-        m_file.addAction(a_open)
+        m_start.addAction(a_open)
         a_batch = act(tr("batch.title"), "program", "")
-        m_file.addAction(a_batch)
-        m_file.addAction(tr("project.title"), self._show_projects)
-        m_file.addAction(tr("workflow.title"), self._show_workflow)
-        m_file.addSeparator()
-        m_file.addAction(a_settings)
-        m_file.addSeparator()
-        m_file.addAction(a_quit)
+        m_start.addAction(a_batch)
+        m_start.addAction(tr("project.title"), self._show_projects)
+        fleet_action = m_start.addAction(tr("bench.fleet"), lambda: self.fleet.reveal())
+        fleet_action.setShortcut("Ctrl+Shift+U")
+        m_start.addAction(tr("workflow.title"), self._show_workflow)
+        m_start.addSeparator()
+        m_start.addAction(a_settings)
+        m_start.addSeparator()
+        m_start.addAction(a_quit)
 
         # Follows the active tool: filled from that tool's toolbar when it opens.
         self._tool_menu = mb.addMenu("")
@@ -394,6 +514,14 @@ class MainWindow(QMainWindow):
         a_eye.setCheckable(True)
         a_eye.setChecked(TrafficView._load_eye_care())
         a_eye.setToolTip(tr("mon.eye_care_tip"))
+        timeline = m_view.addAction(tr("activity.title"))
+        timeline.setShortcut("Ctrl+Shift+T")
+        timeline.triggered.connect(lambda: self._show_activity())
+        m_view.addAction(tr("lab.lab"), lambda: self._show_activity(2))
+        m_view.addAction("Protobuf", lambda: self._show_activity(3))
+        m_view.addAction(tr("bench.txns"), lambda: self._show_activity(4))
+        m_view.addAction(tr("bench.batch"), lambda: self._show_activity(5))
+        m_view.addSeparator()
         m_view.addAction(a_hex)
         m_view.addAction(a_eye)
         # Entries that only make sense for firmware work; hidden on the other tools.
@@ -532,10 +660,18 @@ class MainWindow(QMainWindow):
 
     def _switch_language(self, lang: str) -> None:
         set_language(lang)
+        dialog = getattr(self, "_activity_dialog", None)
+        if dialog is not None:
+            self._save_workspace()
+            dialog.close()
+            dialog.deleteLater()
+            self._activity_dialog = None
+        self.task_badge.setToolTip(tr("activity.title"))
         self._build_menu()
         if hasattr(self, "shell"):
             self.shell.apply_language()
         self.program_page.retranslate()
+        self.fleet.retranslate()
         for page in (
             self.serial_page,
             self.ethernet_page,
@@ -736,9 +872,20 @@ class MainWindow(QMainWindow):
                 wire_protocol=self.probe_panel.protocol_combo.currentData(),
                 reset_type=self.probe_panel.reset_combo.currentData(),
             )
+            self._save_workspace()
             return project_profiles.snapshot()
 
         def apply(payload):
+            dialog = getattr(self, "_activity_dialog", None)
+            if (
+                any(t.key != "scan" for t in self.activity.tasks())
+                or (dialog and dialog.capture.offline is not None)
+                or any(p.is_open or p._retry_port for p in self.fleet.sessions())
+                or self.workflow_active
+                or self.rtt_panel._reader.running
+                or self.serial_page._retry_port
+            ):
+                raise RuntimeError(tr("project.disconnect"))
             if (
                 self.service.connected
                 or self._runner.busy
@@ -760,6 +907,8 @@ class MainWindow(QMainWindow):
                 raise RuntimeError(tr("project.disconnect"))
             if not self.script_page.can_close():
                 raise RuntimeError(tr("script.unsaved"))
+            project_profiles.validate(payload)
+            self.fleet.restore({})
             blockers = [QSignalBlocker(child) for child in self.findChildren(QWidget)]
             project_profiles.apply_profile(payload)
             cfg = get_config()
@@ -787,6 +936,7 @@ class MainWindow(QMainWindow):
             ):
                 page._load_prefs()
             del blockers
+            self._apply_workspace(cfg.extra["workspace"])
             if hasattr(self, "_workflow_dialog"):
                 self._workflow_dialog.load_settings()
             self.serial_page._update_send_preview()
@@ -856,7 +1006,7 @@ class MainWindow(QMainWindow):
         theme = get_theme(name)
         app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(build_stylesheet(theme))
+            apply_stylesheet(app, build_stylesheet(theme))
         self._refresh_combo_popups(theme)
         refresh_icons(self, theme)
         if hasattr(self, "shell"):
@@ -975,21 +1125,23 @@ class MainWindow(QMainWindow):
             return
         self._close_approved = True
         self._probe_timer.stop()
-        runners = [
-            self._runner,
-            self.ethernet_page._runner,
-            self.mqtt_page._runner,
-            self.can_page._runner,
-            self.serial_page._open_runner,
-            self.terminal_page._runner,
-            self.sftp_panel._runner,
-        ]
-        serial_runner = getattr(self.serial_page, "_runner", None)
-        if serial_runner is not None:
-            runners.append(serial_runner)
+        runners = list(self.activity.runners().values())
+        for extra in self.fleet.sessions():
+            extra._hotplug.stop()
+            extra.stop_retry()
+            extra._cancel_transfer()
+        self.serial_page._hotplug.stop()
+        self.serial_page.stop_retry()
+        self.serial_page._cancel_transfer()
         update_running = self._update_thread is not None and self._update_thread.isRunning()
         tasks_running = self.task_manager.any_running()
-        if any(runner.busy for runner in runners) or update_running or tasks_running:
+        self.activity.stop_recording()
+        if (
+            any(runner.busy for runner in runners)
+            or update_running
+            or tasks_running
+            or self.activity.recorder is not None
+        ):
             self.setEnabled(False)
             for runner in runners:
                 runner.cancel()
@@ -1001,10 +1153,15 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(150, self.close)
             return
         try:
+            dialog = getattr(self, "_activity_dialog", None)
+            if dialog and dialog.capture.stream:
+                dialog.capture.finish("")
+            self._save_workspace()
             self._status_timer.stop()
             self._save_geometry()
             flush_ui_state()
             # The shell owns every tool page, so each page's shutdown runs once.
+            self.fleet.shutdown()
             self.task_manager.shutdown()
             if hasattr(self, "shell"):
                 self.shell.shutdown()

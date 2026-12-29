@@ -21,6 +21,11 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def test_usb_error_with_byte_message():
+    assert describe_error(OSError(None, b"USB\nfailed")) == "USB failed"
+    assert describe_error(OSError(errno.EIO, b"USB \xff")) == "USB � (EIO)"
+
+
 def test_refused_connection_names_the_endpoint_and_reason():
     port = _free_port()
     with pytest.raises(OSError) as info:
@@ -105,9 +110,25 @@ def test_flow_mode_sits_on_the_dtr_rts_row(qapp, monkeypatch):
     monkeypatch.setattr(mod, "save_tool_prefs", lambda *_a, **_k: None)
     page = mod.SerialPage()
     assert not hasattr(page, "lbl_flow")
-    row = page.dtr.parentWidget()
-    assert page.rts.parentWidget() is row and page.flow.parentWidget() is row
+    row = page.flow.parentWidget()
+    assert page._flow_tail.parentWidget() is row
+    assert page.dtr.parentWidget() is page._flow_tail
+    assert page.rts.parentWidget() is page._flow_tail
+    order = row.layout()
+    assert order.indexOf(page.flow) < order.indexOf(page._flow_tail)
     assert [page.flow.itemData(i) for i in range(3)] == ["none", "software", "hardware"]
+    enc = page.encoding.parentWidget()
+    assert page._enc_tail.parentWidget() is enc
+    assert page.auto_reconnect.parentWidget() is page._enc_tail
+    assert enc.layout().indexOf(page.encoding) < enc.layout().indexOf(page._enc_tail)
+    assert not hasattr(page, "lbl_reconnect")
+    page.resize(980, 720)
+    page.show()
+    qapp.processEvents()
+    page.splitter.setSizes([260, 720])
+    qapp.processEvents()
+    assert page.flow.width() == page.encoding.width()
+    assert page.flow.width() > 60
     page.close()
 
 

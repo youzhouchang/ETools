@@ -79,6 +79,8 @@ if not exist "%APP_EXE%" (
   echo FAIL: %APP_EXE% not found
   exit /b 1
 )
+"%APP_EXE%" --self-test-protobuf
+if errorlevel 1 ( echo Bundled Protobuf self-test failed & exit /b 1 )
 echo       OK: %APP_EXE%
 
 set "RELEASE_DIR=%CD%\dist\release"

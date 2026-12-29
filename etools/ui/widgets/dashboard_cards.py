@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import time
 from collections import deque
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
@@ -161,6 +162,7 @@ class _Meter(QWidget):
 
     def __init__(self, kind: str, spec: DashWidget | None = None, parent: QWidget | None = None):
         super().__init__(parent)
+        self.channel = 0
         self.kind = kind
         self.spec = spec or DashWidget(type=kind)
         self._value = 0.0
@@ -211,8 +213,7 @@ class _Meter(QWidget):
     # -- colours ------------------------------------------------------
 
     def _accent(self) -> QColor:
-        theme = get_theme()
-        return QColor(self.spec.color or theme.accent)
+        return channel_color(self.channel, self.spec.color)
 
     def _level_color(self, level: str | None = None) -> QColor:
         theme = get_theme()
@@ -264,7 +265,7 @@ class _Meter(QWidget):
         text = self._text()
         unit = self.spec.unit if self._has_value else ""
         gap = 6.0
-        px = max(9, int(rect.height() * 0.82))
+        px = min(60, max(9, int(rect.height() * 0.82)))
         while True:
             number_font = QFont(self.font())
             number_font.setBold(True)
@@ -276,7 +277,7 @@ class _Meter(QWidget):
             total = number_w + (gap + unit_w if unit else 0.0)
             if total <= rect.width() or px <= 9:
                 break
-            px -= 1
+            px = max(9, min(px - 1, int(px * rect.width() / total)))
         if align == Qt.AlignmentFlag.AlignHCenter:
             x = rect.left() + (rect.width() - total) / 2
         else:
@@ -360,6 +361,8 @@ class _Meter(QWidget):
             if lit
             else (self.spec.off_text or tr("dash.lamp.off"))
         )
+        if not self._has_value:
+            label = "—"
         label_h = min(22.0, rect.height() * 0.28)
         area = QRectF(rect.left(), rect.top(), rect.width(), rect.height() - label_h - 2)
         radius = max(8.0, min(area.width(), area.height()) / 2 - 6)
@@ -447,7 +450,7 @@ class _Meter(QWidget):
 
     def _small_font(self) -> QFont:
         font = QFont(self.font())
-        font.setPixelSize(10)
+        font.setPixelSize(12)
         return font
 
     def _paint_bar_horizontal(self, painter: QPainter, rect: QRectF) -> None:
@@ -510,7 +513,7 @@ class _Meter(QWidget):
             size = min(rect.width(), rect.height() - labels_h * 0.6)
             start_deg, sweep_deg = 225.0, -270.0
         size = max(40.0, size)
-        track_w = max(6.0, size * 0.085)
+        track_w = max(6.0, size * 0.055)
         outer = size / 2
         radius = outer - track_w / 2 - 9
         cx = rect.center().x()
@@ -519,7 +522,7 @@ class _Meter(QWidget):
             spare = rect.height() - labels_h - outer
             cy = rect.top() + max(0.0, spare / 2) + outer
         else:
-            cy = rect.top() + outer
+            cy = rect.center().y() + (0 if style == "ring" else size * 0.035)
         box = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
         # Alert bands on a thin outer ring.
         zone_box = box.adjusted(
@@ -600,7 +603,7 @@ class _Meter(QWidget):
         sweep_deg: float,
     ) -> None:
         painter.setFont(self._small_font())
-        painter.setPen(QColor(get_theme().text_muted))
+        painter.setPen(QColor(get_theme().text_dim))
         for frac, text in ((0.0, f"{self._min:g}"), (1.0, f"{self._max:g}")):
             angle = math.radians(start_deg + sweep_deg * frac)
             x = cx + radius * math.cos(angle)
@@ -612,10 +615,25 @@ class _Meter(QWidget):
             )
 
 
+def channel_color(index, custom):
+    theme = get_theme()
+    colors = (
+        (theme.accent, theme.success, "#C2A2FF", "#58D7E7", "#FFA785")
+        if theme.name == "dark"
+        else (theme.accent, "#087D66", "#8052C2", "#087A97", "#AC501B")
+    )
+    return QColor(custom or colors[index % len(colors)])
+
+
 class DashCard(QWidget):
+    STALE = 3.0
+
     def __init__(self, spec: DashWidget, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.spec = spec
+        self.channel = 0
+        self.samples = deque(maxlen=300)
+        self.last_sample = None
         self._level = "ok"
         self.setObjectName("dashCard")
         lay = QVBoxLayout(self)
@@ -625,7 +643,14 @@ class DashCard(QWidget):
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(6)
+        self.tag = QLabel()
+        self.tag.setObjectName("dashTag")
+        head.addWidget(self.tag)
         self.caption = QLabel(self._caption())
+        self.caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.caption.setTextFormat(Qt.PlainText)
+        self.caption.setToolTip(self._caption() + "\n" + spec.bind)
+
         self.caption.setObjectName("dashCaption")
         self.caption.setMinimumHeight(24)
         head.addWidget(self.caption, 1)
@@ -653,11 +678,79 @@ class DashCard(QWidget):
             lay.addWidget(self._value)
         foot = QHBoxLayout()
         foot.setContentsMargins(0, 0, 0, 0)
-        foot.addStretch(1)
+        self.binding = QLabel()
+        self.binding.setObjectName("dashFoot")
+        self.binding.setTextFormat(Qt.PlainText)
+        self.binding.setToolTip(spec.bind)
+        self.binding.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        foot.addWidget(self.binding, 1)
+        self.fresh = QLabel()
+        self.fresh.setObjectName("dashFoot")
+        foot.addWidget(self.fresh)
+
         self.grip = DashGrip(self)
         foot.addWidget(self.grip)
         lay.addLayout(foot)
         self.setAccessibleName(self._caption())
+        self.setToolTip(spec.bind)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.set_channel(0)
+        self.freshness(time.monotonic(), False)
+
+    def signal_color(self):
+        return channel_color(self.channel, self.spec.color)
+
+    def set_channel(self, index):
+        self.channel = index
+        if self._meter:
+            self._meter.channel = index
+        self._theme = get_theme().name
+        self.tag.setText(f"CH {index + 1:02d}")
+        self.tag.setStyleSheet(
+            f"color:{self.signal_color().name()};font-weight:700;font-size:12px;"
+        )
+
+    def freshness(self, now, frozen):
+        if self.last_sample is None:
+            key = "wait"
+        elif frozen:
+            key = "held"
+        elif now - self.last_sample > self.STALE:
+            key = "stale"
+        else:
+            key = "live"
+        state = tr("dash." + key)
+        if key == "stale":
+            state += f"  {int(now - self.last_sample)} s"
+        if self._theme != get_theme().name:
+            self.set_channel(self.channel)
+            self.fresh.clear()
+        if self.fresh.text() != state:
+            self.fresh.setText(state)
+            color = get_theme().text_dim
+            if key == "stale":
+                color = get_theme().warning if self._theme == "dark" else "#915000"
+            elif key == "live":
+                color = get_theme().success if self._theme == "dark" else "#087D66"
+            self.fresh.setStyleSheet(f"color:{color};")
+        if self.binding.width() == getattr(self, "_binding_width", None):
+            return key
+        self._binding_width = self.binding.width()
+        bind = self.spec.bind.replace(".payload.response.status.", " / ")
+        if bind.startswith("/dev/"):
+            bind = bind[5:]
+        self.binding.setText(
+            self.binding.fontMetrics().elidedText(
+                bind, Qt.ElideMiddle, max(self.binding.width(), 1)
+            )
+        )
+        return key
+
+    def freeze(self):
+        if self._meter:
+            self._meter._ease.stop()
+            self._meter._shown = self._meter._value
+            self._meter.update()
 
     def _caption(self) -> str:
         name = self.spec.title or self.spec.bind
@@ -691,19 +784,20 @@ class DashCard(QWidget):
         if self._level in {"warn", "crit"}:
             edge = theme.danger if self._level == "crit" else theme.warning
             width = 1.6
-        if selected:
-            edge = theme.accent
+        if (selected or self.hasFocus()) and self._level == "ok":
+            edge = self.signal_color().name()
             width = 1.6
         pen = QPen(QColor(edge))
         pen.setWidthF(width)
         painter.setPen(pen)
-        painter.setBrush(QColor(theme.bg_hover if selected else theme.bg_input))
+        painter.setBrush(QColor(theme.bg_input))
         rect = QRectF(self.rect()).adjusted(0.8, 0.8, -0.8, -0.8)
         painter.drawRoundedRect(rect, _CARD_RADIUS, _CARD_RADIUS)
 
-    def push(self, frame: dict[str, float]) -> None:
+    def push(self, frame: dict[str, float], stamp=None) -> None:
+        stamp = time.monotonic() if stamp is None else stamp
         if self.spec.type == "attitude3d":
-            self._push_attitude(frame)
+            self._push_attitude(frame, stamp)
             return
         if self.spec.type == "multiplot":
             batch: dict[str, float] = {}
@@ -717,6 +811,7 @@ class DashCard(QWidget):
             if self._plot is not None and batch:
                 self._plot.push_batch(batch)
             if texts:
+                self.last_sample = stamp
                 self._value.setText("  ".join(texts))
             return
         raw = lookup(frame, self.spec.binds()[0] if self.spec.binds() else "1")
@@ -725,6 +820,8 @@ class DashCard(QWidget):
         value = transform(self.spec, raw)
         if value is None:
             return
+        self.last_sample = stamp
+        self.samples.append((stamp, value))
         level, direction = ("ok", "")
         if self.spec.type in {"value", "gauge", "bar", "plot"}:
             level, direction = assess(self.spec, value)
@@ -741,7 +838,7 @@ class DashCard(QWidget):
             shown if level == "ok" else f"{shown}, {tr('dash.level.' + level)}"
         )
 
-    def _push_attitude(self, frame: dict[str, float]) -> None:
+    def _push_attitude(self, frame: dict[str, float], stamp) -> None:
         if self._attitude is None:
             return
         values: list[float] = []
@@ -753,6 +850,7 @@ class DashCard(QWidget):
         quat = attitude_quat(self.spec.mode, values)
         if quat is None:
             return
+        self.last_sample = stamp
         self._attitude.set_quaternion(quat)
         roll, pitch, yaw = quat_to_euler(*quat)
         self._value.setText(f"roll {roll:+.1f}  pitch {pitch:+.1f}  yaw {yaw:+.1f}")

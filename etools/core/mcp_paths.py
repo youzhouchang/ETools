@@ -17,6 +17,8 @@ from etools.core.mcp_server import ToolError
 
 #: File types each tool kind accepts. Anything else is refused even inside a root.
 KIND_EXTENSIONS: dict[str, frozenset[str]] = {
+    "proto": frozenset({".proto"}),
+    "capture": frozenset({".etlog"}),
     "firmware": frozenset({".hex", ".bin", ".elf", ".axf", ".out", ".srec", ".s19", ".s37"}),
     "elf": frozenset({".elf", ".axf", ".out"}),
     "dbc": frozenset({".dbc"}),
@@ -27,7 +29,7 @@ KIND_EXTENSIONS: dict[str, frozenset[str]] = {
 }
 
 #: Extensions an agent may create.
-OUTPUT_EXTENSIONS = frozenset({".bin", ".hex", ".txt", ".csv", ".json", ".log", ".dat"})
+OUTPUT_EXTENSIONS = frozenset({".bin", ".hex", ".txt", ".csv", ".json", ".log", ".dat", ".etlog"})
 
 MAX_INPUT_BYTES = 128 * 1024 * 1024
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
@@ -101,7 +103,7 @@ class PathPolicy:
             )
         if not real.is_file():
             raise ToolError(f"file not found: {real}")
-        if real.stat().st_size > MAX_INPUT_BYTES:
+        if kind != "capture" and real.stat().st_size > MAX_INPUT_BYTES:
             raise ToolError(f"file is larger than {MAX_INPUT_BYTES // (1024 * 1024)} MiB")
         return real
 

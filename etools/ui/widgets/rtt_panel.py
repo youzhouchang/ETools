@@ -33,6 +33,7 @@ class _RttReader(QObject):
 
     text_received = Signal(int, str)
     raw_received = Signal(int, bytes)
+    written = Signal(int, bytes)
     status = Signal(str)
     channels_ready = Signal(int, int)  # n_up, n_down
     # The leading int is the session generation; a reader abandoned by a slow
@@ -122,21 +123,20 @@ class _RttReader(QObject):
         self._running = False
         self._cb = None
 
-    def write_down(self, channel: int, data: bytes) -> None:
-        if not self._cb:
-            return
+    def write_down(self, channel: int, data: bytes) -> int:
+        downs = getattr(self._cb, "down_channels", None) or []
+        if not 0 <= channel < len(downs) or not PROBE_LOCK.acquire(blocking=False):
+            return 0
         try:
-            downs = getattr(self._cb, "down_channels", None) or []
-            if 0 <= channel < len(downs):
-                # Runs on the GUI thread: skip instead of freezing during a flash job.
-                if not PROBE_LOCK.acquire(blocking=False):
-                    return
-                try:
-                    downs[channel].write(data)
-                finally:
-                    PROBE_LOCK.release()
+            sent = int(downs[channel].write(data) or 0)
         except Exception:
             log.exception("RTT write down failed")
+            return 0
+        finally:
+            PROBE_LOCK.release()
+        if sent > 0:
+            self.written.emit(channel, data[:sent])
+        return sent
 
     def _poll_loop(self, cb: Any, stop: threading.Event, generation: int) -> None:
         """Worker thread: read every up-channel without touching Qt widgets."""
@@ -244,6 +244,7 @@ class RttPanel(QWidget):
         self.ch_spin.setPrefix(tr("rtt.channel") + " ")
         self.ch_spin.setFixedWidth(90)
         self.send_edit = QLineEdit()
+        self.send_edit.setObjectName("txInput")
         self.send_edit.setPlaceholderText(tr("rtt.send_ph"))
         self.send_edit.setEnabled(False)
         self.send_btn = QPushButton(tr("rtt.send"))
@@ -259,6 +260,7 @@ class RttPanel(QWidget):
         self._views.clear()
         ph = QPlainTextEdit()
         ph.setObjectName("logView")
+        ph.setProperty("ioPane", True)
         ph.setReadOnly(True)
         ph.setPlaceholderText(tr("rtt.ph"))
         self.tabs.addTab(ph, tr("rtt.channel_none"))
@@ -334,6 +336,7 @@ class RttPanel(QWidget):
         for i in range(max(1, n_up)):
             view = QPlainTextEdit()
             view.setObjectName("logView")
+            view.setProperty("ioPane", True)
             view.setReadOnly(True)
             view.setMaximumBlockCount(MAX_VIEW_LINES)
             TextStyler(view).bind("rtt.view")
@@ -357,8 +360,12 @@ class RttPanel(QWidget):
         data = self.send_edit.text()
         if not data:
             return
-        self._reader.write_down(self.ch_spin.value(), (data + "\n").encode("utf-8"))
-        self.send_edit.clear()
+        raw = (data + "\n").encode("utf-8")
+        sent = self._reader.write_down(self.ch_spin.value(), raw)
+        if sent == len(raw):
+            self.send_edit.clear()
+        else:
+            self.status_label.setText(tr("activity.partial", sent=sent, total=len(raw)))
 
     # -- MCP helpers ----------------------------------------------------
 
@@ -397,7 +404,9 @@ class RttPanel(QWidget):
             return "RTT is not running"
         if not 0 <= channel < self._reader.n_down:
             return f"RTT has {self._reader.n_down} down channel(s); channel {channel} is invalid"
-        self._reader.write_down(channel, data)
+        sent = self._reader.write_down(channel, data)
+        if sent != len(data):
+            return tr("activity.partial", sent=sent, total=len(data))
         return ""
 
     def shutdown(self) -> None:

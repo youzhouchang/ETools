@@ -64,7 +64,7 @@ class McpService(QObject):
             window,
             pump,
             {"rtt": self.rtt_capture, "swo": self.swo_capture},
-            lambda: self.settings.allow_control,
+            lambda: self.settings.require_token and self.settings.allow_control,
             dangerous_allowed=lambda: self.settings.allow_control and self.settings.allow_dangerous,
             paths=paths,
             jobs=self.jobs,
@@ -78,6 +78,9 @@ class McpService(QObject):
             authorize=self._authorize,
             on_call=self._on_call,
         )
+        self.sessions = self._ctx.sessions
+        self._protocol.resolve_session = self.sessions.resolve
+        window.activity.serial_closed.connect(self._serial_closed)
         self._server = McpHttpServer(self._protocol)
         self._window = window
         self._tap_probe_streams(window)
@@ -85,6 +88,10 @@ class McpService(QObject):
     @property
     def context(self) -> McpContext:
         return self._ctx
+
+    def _serial_closed(self, source):
+        if self.sessions.revoke_source(source):
+            self.state_changed.emit()
 
     def _selected_files(self) -> list[str]:
         """Files the user picked in the UI (the Program tool's firmware)."""
@@ -98,13 +105,14 @@ class McpService(QObject):
 
     def _on_call(self, record: CallRecord) -> None:
         tool = self.registry.get(record.tool)
-        if tool is not None and tool.access != ACCESS_READ:
+        if record.agent != "main" or (tool is not None and tool.access != ACCESS_READ):
             log.info(
-                "MCP %s call %s ok=%s args=%s",
-                tool.access,
+                "MCP agent=%s %s call %s ok=%s ms=%s",
+                record.agent,
+                tool.access if tool else "unknown",
                 record.tool,
                 record.ok,
-                record.arguments[:300],
+                record.ms,
             )
         self.activity.emit(record)
 
@@ -178,7 +186,13 @@ class McpService(QObject):
         self.state_changed.emit()
         return True
 
+    def _cancel_plans(self):
+        for job in self.jobs.running():
+            if job.kind == "lua_plan":
+                self.jobs.cancel(job.id)
+
     def stop(self) -> None:
+        self._cancel_plans()
         self._server.stop()
         self.state_changed.emit()
 
@@ -188,16 +202,23 @@ class McpService(QObject):
             self.start()
 
     def regenerate_token(self) -> str:
+        self.sessions.revoke()
         token = new_token()
         self.restart_if_running()
         self.state_changed.emit()
         return token
 
     def shutdown(self) -> None:
+        self.sessions.revoke()
+        self._cancel_plans()
         self._server.stop()
         logging.getLogger().removeHandler(self.errors)
 
     def apply_settings(self, settings: McpSettings) -> None:
+        if not settings.require_token:
+            self.sessions.revoke()
+        if not settings.require_token or not settings.allow_control:
+            self._cancel_plans()
         self.settings = settings
         settings.save()
         self.state_changed.emit()

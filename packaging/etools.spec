@@ -16,11 +16,12 @@ _icon_path = project_root / "docs" / "icons" / "png" / "etools.ico"
 exe_icon = str(_icon_path) if (sys.platform == "win32" and _icon_path.is_file()) else None
 if exe_icon:
     print(f"EXE icon: {exe_icon}")
-else:
+elif sys.platform=="win32":
     print("WARN: etools.ico missing — Windows exe will use the default icon")
 
 # Qt Designer forms + UI icons
 datas = [
+    (str(project_root / "etools" / "mcp_stdio.py"), "etools"),
     (str(project_root / "etools" / "ui" / "forms"), "etools/ui/forms"),
     (
         str(project_root / "etools" / "ui" / "resources" / "icons"),
@@ -43,9 +44,15 @@ datas += collect_data_files("cmsis_pack_manager", includes=["**/*"])
 # pyOCD discovers probe plugins through its distribution entry points.
 datas += copy_metadata("pyocd")
 
+datas += collect_data_files("grpc_tools", includes=["_proto/**/*.proto"])
+datas.append((str(project_root / "docs" / "examples"), "docs/examples"))
 binaries = []
 
 hiddenimports = [
+    "grpc_tools._protoc_compiler",
+    "grpc_tools.grpc_version",
+    "grpc_tools.python_version",
+    "google._upb._message",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",

@@ -289,7 +289,7 @@ def test_client_snippets_are_valid_and_carry_the_token():
     }
     assert "headers" not in json.loads(client_snippet("cursor", url))["mcpServers"]["etools"]
     stdio = json.loads(client_snippet("stdio", url, "tok"))["mcpServers"]["etools"]
-    assert stdio["args"][:2] == ["-m", "etools.mcp_stdio"]
+    assert stdio["args"][3].endswith("mcp_stdio.py")
     assert stdio["env"]["ETOOLS_MCP_TOKEN"] == "tok"
     assert "claude mcp add" in client_snippet("claude_code", url, "tok")
     assert "tools/list" in client_snippet("curl", url, "tok")
@@ -297,3 +297,46 @@ def test_client_snippets_are_valid_and_carry_the_token():
         client_snippet(key, url, "")
     with pytest.raises(ValueError):
         client_snippet("other", url)
+
+
+def test_generated_stdio_from_another_directory(server, tmp_path):
+    import os
+    import subprocess
+
+    config = json.loads(client_snippet("stdio", server.url(), "secret"))["mcpServers"]["etools"]
+    calls = [
+        {"id": 1, "method": "initialize", "params": {}},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/list"},
+        {
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": "调试"}},
+        },
+    ]
+    lines = "".join(json.dumps({"jsonrpc": "2.0", **c}) + "\n" for c in calls)
+    proc = subprocess.run(
+        [config["command"], *config["args"]],
+        cwd=tmp_path,
+        env={**os.environ, **config["env"]},
+        input=lines,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=10,
+        check=True,
+    )
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [r["id"] for r in replies] == [1, 2, 3]
+    assert replies[-1]["result"]["structuredContent"] == {"echo": "调试"}
+
+
+def test_invalid_empty_array_arguments():
+    reply = _protocol().handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "poke", "arguments": []},
+        }
+    )
+    assert reply["error"]["code"] == -32602

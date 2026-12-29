@@ -65,7 +65,11 @@ class Job:
         }
         if self.error:
             out["error"] = self.error
-        if with_result and self.state == DONE and self.result is not None:
+        if (
+            with_result
+            and (self.state == DONE or (self.state == CANCELLED and self.kind == "lua_plan"))
+            and self.result is not None
+        ):
             out["result"] = self.result
         return out
 

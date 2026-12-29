@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+from enum import Enum
+
 from PySide6.QtCore import QObject, Signal
 
 from etools.core.checksum import append_checksum
 from etools.core.hextext import parse_hex_input
 
 _ENDINGS = {"none": b"", "lf": b"\n", "cr": b"\r", "crlf": b"\r\n"}
+
+
+class LinkState(str, Enum):
+    CLOSED = "closed"
+    OPENING = "opening"
+    ONLINE = "online"
+    RETRY = "retry"
+    FAILED = "failed"
 
 
 class LinkController(QObject):
@@ -22,11 +32,19 @@ class LinkController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self.opened = False
+        self.state = LinkState.CLOSED
+        self.error = ""
+
+    @property
+    def opened(self) -> bool:
+        return self.state == LinkState.ONLINE
+
+    def transition(self, state: LinkState, error: str = "") -> None:
+        self.state, self.error = state, error
+        self.state_changed.emit()
 
     def set_opened(self, opened: bool) -> None:
-        self.opened = bool(opened)
-        self.state_changed.emit()
+        self.transition(LinkState.ONLINE if opened else LinkState.CLOSED)
 
     def notify(self) -> None:
         self.state_changed.emit()

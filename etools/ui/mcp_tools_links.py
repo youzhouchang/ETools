@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import re
+import socket
 import struct
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -12,6 +15,7 @@ from etools.core.capture_buffer import KIND_RX
 from etools.core.checksum import ALGORITHMS, compute_checksum
 from etools.core.mcp_server import ACCESS_CONTROL, ToolError
 from etools.ui.mcp_common import (
+    SERIAL_SOURCES,
     McpContext,
     collect_rx,
     hex_bytes,
@@ -52,9 +56,8 @@ def register(ctx: McpContext, add: Adder) -> None:
 
     def transmit(source: str, raw: bytes, peer: str | None = None) -> None:
         page = ctx.page(source)
-        if source == "serial":
-            if not ctx.gui(lambda: page.lua_write(raw)):
-                raise ToolError("serial port is not open")
+        if source in SERIAL_SOURCES:
+            ctx.serial_write(page, raw)
             return
         error = ctx.gui(lambda: page.mcp_send(raw, peer))
         if error:
@@ -104,7 +107,12 @@ def register(ctx: McpContext, add: Adder) -> None:
             max_bytes=max_bytes,
             peer=str(peer) if peer and source == "ethernet" else None,
         )
-        out = {"sent_bytes": len(raw), "stopped_because": reason, "next_seq": cursor}
+        out = {
+            "source": source,
+            "sent_bytes": len(raw),
+            "stopped_because": reason,
+            "next_seq": cursor,
+        }
         out.update(_reply_view(data, encoding, fmt))
         if reason == "timeout" and not data:
             out["note"] = "no reply within the timeout"
@@ -132,7 +140,7 @@ def register(ctx: McpContext, add: Adder) -> None:
         "serial_transact",
         "Send data on the open serial port and return the reply in one call (waits for "
         "silence, a marker text or the timeout). Use instead of serial_send + traffic_wait_for.",
-        lambda args: transact("serial", args),
+        lambda args: transact(args.get("source", "serial"), args),
         transact_props,
         ("data",),
         ACCESS_CONTROL,
@@ -149,36 +157,43 @@ def register(ctx: McpContext, add: Adder) -> None:
 
     # ---- Modbus -----------------------------------------------------------
 
+    transactions = itertools.count(1)
+
     def modbus_exchange(args: dict[str, Any], request: bytes, mode: str) -> dict[str, Any]:
         source = str(args.get("source", "serial"))
-        if source not in ("serial", "ethernet"):
+        if source not in (*SERIAL_SOURCES, "ethernet"):
             raise ToolError("source must be serial or ethernet")
-        link_page(source)
+        page = link_page(source)
+        peer = args.get("peer") or None
+        if source == "ethernet":
+            status = ctx.gui(page.mcp_status)
+            if status["mode"] == "server" and (not peer or peer not in status["peers"]):
+                raise ToolError("Select one connected peer from link_status")
+            if status["mode"] == "udp":
+                peer = f"{socket.gethostbyname(status['host'])}:{status['port']}"
+        if mode == modbus.MODE_TCP:
+            request = (next(transactions) & 0xFFFF).to_bytes(2, "big") + request[2:]
         timeout_s = min(max(int(args.get("timeout_ms", 1500)), 50), 30_000) / 1000.0
-        buf = ctx.buffer(source)
-        mark = buf.last_seq
-        transmit(source, request, args.get("peer"))
-
-        def complete(data: bytes) -> bool:
-            length = modbus.response_length(data, mode)
-            return length is not None and len(data) >= length
-
-        data, _cursor, reason = collect_rx(
-            ctx, source, mark, complete=complete, timeout_s=timeout_s, max_bytes=1024
+        mark = ctx.buffer(source).last_seq
+        transmit(source, request, peer)
+        matcher = modbus.ReplyMatcher(request, mode)
+        _, _, reason = collect_rx(
+            ctx,
+            source,
+            mark,
+            complete=matcher,
+            timeout_s=timeout_s,
+            max_bytes=65536,
+            peer=peer if source == "ethernet" else None,
         )
-        out: dict[str, Any] = {"request_hex": request.hex(" ").upper()}
-        if not data:
-            out.update(ok=False, error="no response within the timeout")
+        out = {"request_hex": request.hex(" ").upper()}
+        response = matcher.response
+        if response is None:
+            out.update(
+                ok=False, error=matcher.error or "no matching response", stopped_because=reason
+            )
             return out
-        out["response_hex"] = data.hex(" ").upper()
-        length = modbus.response_length(data, mode)
-        if length is not None and len(data) > length:
-            data = data[:length]
-        try:
-            response = modbus.parse_response(data, mode)
-        except ValueError as exc:
-            out.update(ok=False, error=f"bad response frame: {exc}", stopped_because=reason)
-            return out
+        out["response_hex"] = matcher.frame.hex(" ").upper()
         if response.get("error"):
             code = int(response.get("exception", 0))
             out.update(
@@ -242,7 +257,7 @@ def register(ctx: McpContext, add: Adder) -> None:
         return out
 
     modbus_props = {
-        "source": {"type": "string", "enum": ["serial", "ethernet"]},
+        "source": {"type": "string", "enum": [*SERIAL_SOURCES, "ethernet"]},
         "mode": {"type": "string", "enum": list(modbus.MODES), "description": "Default rtu."},
         "slave": {"type": "integer", "description": "Slave / unit id, default 1."},
         "timeout_ms": {"type": "integer"},
@@ -271,6 +286,7 @@ def register(ctx: McpContext, add: Adder) -> None:
             "swap_words": {"type": "boolean", "description": "Low register word first."},
         },
         ("address",),
+        ACCESS_CONTROL,
     )
 
     def modbus_write(args: dict[str, Any]) -> dict[str, Any]:
@@ -319,25 +335,25 @@ def register(ctx: McpContext, add: Adder) -> None:
 
     # ---- CAN / CANopen --------------------------------------------------
 
-    def can_exchange_frame(node: int, request: bytes, cob_request: int, timeout_s: float) -> bytes:
-        """Send one SDO frame and wait for the node's 8-byte answer."""
-        page = ctx.page("can")
+    def can_exchange_frame(node, request, cob_request, timeout_s, object_id):
+        page = link_page("can")
         buf = ctx.buffer("can")
-        mark = buf.last_seq
+        cursor = buf.last_seq
         if not ctx.gui(lambda: page.lua_send_frame(cob_request, request.hex(" "), False, False)):
             raise ToolError("CAN link is not open")
-        data, _cursor, _reason = collect_rx(
-            ctx,
-            "can",
-            mark,
-            complete=lambda b: len(b) >= 8,
-            timeout_s=timeout_s,
-            max_bytes=8,
-            peer=f"{canopen.SDO_SERVER_BASE + node:03X}",
-        )
-        if len(data) < 8:
-            raise ToolError(f"node {node} did not answer within {timeout_s:g} s")
-        return data[:8]
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            records, lost = buf.read(cursor, 1000, [KIND_RX])
+            if lost:
+                raise ToolError("CAN capture overflow")
+            for record in records:
+                cursor = record.seq
+                if record.peer == f"{canopen.SDO_SERVER_BASE + node:03X}" and canopen.matches_sdo(
+                    request, record.data, object_id
+                ):
+                    return record.data
+            time.sleep(0.01)
+        raise ToolError(f"No matching SDO reply from node {node} within {timeout_s:g} s")
 
     def sdo_args(args: dict[str, Any]) -> tuple[int, int, int, float]:
         node = to_int(args["node"], "node")
@@ -351,7 +367,8 @@ def register(ctx: McpContext, add: Adder) -> None:
     def canopen_sdo_read(args: dict[str, Any]) -> dict[str, Any]:
         node, index, sub, timeout_s = sdo_args(args)
         cob, request = canopen.sdo_read_request(node, index, sub)
-        first = can_exchange_frame(node, request, cob, timeout_s)
+        object_id = request[1:4]
+        first = can_exchange_frame(node, request, cob, timeout_s, object_id)
         if first[0] == canopen.SDO_ABORT:
             result = canopen.parse_sdo_response(first)
             raise ToolError(f"SDO abort: {result.error}")
@@ -367,14 +384,18 @@ def register(ctx: McpContext, add: Adder) -> None:
         toggle = 0
         while True:
             cob, request = canopen.sdo_upload_segment_request(node, toggle)
-            segment = canopen.parse_sdo_segment(can_exchange_frame(node, request, cob, timeout_s))
+            segment = canopen.parse_sdo_segment(
+                can_exchange_frame(node, request, cob, timeout_s, object_id)
+            )
             if not segment.ok:
                 raise ToolError(f"segmented SDO failed: {segment.error}")
             data.extend(segment.data)
-            if segment.last:
-                break
-            if len(data) > _SDO_TOTAL_LIMIT:
+            if len(data) > _SDO_TOTAL_LIMIT or (size and len(data) > size):
                 raise ToolError("segmented SDO exceeded the size limit")
+            if segment.last:
+                if first[0] & 1 and len(data) != size:
+                    raise ToolError("SDO upload length mismatch")
+                break
             toggle ^= 1
         out["segmented"] = True
         out["size"] = len(data)
@@ -395,6 +416,7 @@ def register(ctx: McpContext, add: Adder) -> None:
         canopen_sdo_read,
         sdo_props,
         ("node", "index"),
+        ACCESS_CONTROL,
     )
 
     def canopen_sdo_write(args: dict[str, Any]) -> dict[str, Any]:
@@ -415,7 +437,7 @@ def register(ctx: McpContext, add: Adder) -> None:
         if not 1 <= len(raw) <= 4:
             raise ToolError("only expedited writes of 1-4 bytes are supported")
         cob, request = canopen.sdo_write_request(node, index, sub, raw)
-        reply = can_exchange_frame(node, request, cob, timeout_s)
+        reply = can_exchange_frame(node, request, cob, timeout_s, request[1:4])
         result = canopen.parse_sdo_response(reply)
         if not result.ok:
             raise ToolError(f"SDO write rejected: {result.error}")

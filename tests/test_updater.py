@@ -27,6 +27,9 @@ def test_parse_version():
 
 
 def test_is_newer():
+    assert is_newer("v1.0.0", "1.0.0-rc.1")
+    assert is_newer("v1.0.0-rc.2", "1.0.0-rc.1")
+    assert not is_newer("1.0.0-rc.1", "1.0.0")
     assert is_newer("0.2.0", "0.1.0")
     assert is_newer("v0.1.1", "0.1.0")
     assert not is_newer("0.1.0", "0.1.0")
@@ -34,9 +37,7 @@ def test_is_newer():
 
 
 def _assets(*names: str) -> list[dict]:
-    return [
-        {"name": n, "browser_download_url": f"https://example.com/{n}"} for n in names
-    ]
+    return [{"name": n, "browser_download_url": f"https://example.com/{n}"} for n in names]
 
 
 def test_pick_best_asset_windows():

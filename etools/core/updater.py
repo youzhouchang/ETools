@@ -60,7 +60,11 @@ def parse_version(text: str) -> tuple[int, ...]:
 
 
 def is_newer(latest: str, current: str) -> bool:
-    return parse_version(latest) > parse_version(current)
+    def order(text):
+        rc = re.search(r"(?i)-?rc[.]?(\d+)$", text or "")
+        return parse_version(text), not rc, int(rc[1]) if rc else 0
+
+    return order(latest) > order(current)
 
 
 def fetch_latest_release(timeout: float = _TIMEOUT_S) -> dict:
@@ -328,9 +332,7 @@ def can_auto_install(path: Path | str | None = None) -> bool:
         if kind == "portable":
             return n.endswith(".tar.gz") or n.endswith(".tgz")
         if kind == "deb":
-            return n.endswith(".deb") and bool(
-                shutil.which("pkexec") and shutil.which("apt-get")
-            )
+            return n.endswith(".deb") and bool(shutil.which("pkexec") and shutil.which("apt-get"))
     return False
 
 
@@ -355,8 +357,10 @@ def apply_update(package: Path) -> str:
         return _apply_linux_appimage(package)
     if plat == "linux" and kind == "deb" and name.endswith(".deb"):
         return _apply_linux_deb(package)
-    if plat == "linux" and kind == "portable" and (
-        name.endswith(".tar.gz") or name.endswith(".tgz")
+    if (
+        plat == "linux"
+        and kind == "portable"
+        and (name.endswith(".tar.gz") or name.endswith(".tgz"))
     ):
         return _apply_linux_portable(package)
     raise RuntimeError(f"unsupported package: {package.name}")

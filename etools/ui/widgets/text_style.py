@@ -13,11 +13,13 @@ import weakref
 from dataclasses import dataclass, replace
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QColorDialog, QFontDialog, QMenu, QPlainTextEdit, QWidget
+from shiboken6 import isValid
 
 from etools.i18n import tr
+from etools.ui.styles import CONSOLES
 
 #: Key under which a scope stores its style (``config.extra["ui"][scope]``).
 STYLE_KEY = "text_style"
@@ -27,6 +29,8 @@ SIZE_CHOICES = (8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24)
 
 #: (id, foreground, background) for the color scheme menu; the label is ``text.scheme.<id>``.
 SCHEMES: tuple[tuple[str, str, str], ...] = (
+    ("midnight", CONSOLES["dark"].ink, CONSOLES["dark"].base),
+    ("mist", CONSOLES["light"].ink, CONSOLES["light"].base),
     ("terminal", "#33FF66", "#0C0C0C"),
     ("dark", "#D4D4D4", "#1E1E1E"),
     ("paper", "#1A1A1A", "#FFFFFF"),
@@ -126,6 +130,7 @@ class TextStyle:
 class TextStyler(QObject):
     """Right-click style menu, live styling and persistence for one text view."""
 
+    changed = Signal()
     _live: list[weakref.ReferenceType[TextStyler]] = []
 
     def __init__(self, view: QPlainTextEdit, *, base_sheet: str = "") -> None:
@@ -150,7 +155,7 @@ class TextStyler(QObject):
         out: list[TextStyler] = []
         for ref in cls._live:
             item = ref()
-            if item is not None:
+            if item is not None and isValid(item) and isValid(item._view):
                 alive.append(ref)
                 out.append(item)
         cls._live = alive
@@ -203,6 +208,7 @@ class TextStyler(QObject):
         # polished, and clearing it hands the font back to the theme untouched. An explicit
         # setFont() here would pin a stale pre-polish font and break "reset to default".
         view.setStyleSheet(sheet)
+        self.changed.emit()
 
     # -- edits ------------------------------------------------------------------------
 

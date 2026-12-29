@@ -1,6 +1,6 @@
 [project]
 name = "etools"
-version = "0.9.1"
+version = "1.0.0-rc.1"
 description = "ETools — Embedded engineer workbench (MCU flash + serial / network / CAN / SSH tools)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,8 @@ dependencies = [
     "pyelftools>=0.31",
     "lupa>=2.0",
     "python-can>=4.0",
+    "grpcio-tools>=1.71,<2",
+    "protobuf>=6.31,<8",
 ]
 
 [project.optional-dependencies]
@@ -41,6 +43,10 @@ include = ["etools*"]
 [tool.setuptools.package-data]
 "etools.ui.forms" = ["*.ui"]
 "etools.ui" = ["forms/*.ui", "resources/icons/*.svg"]
+
+[tool.setuptools.data-files]
+"share/etools/docs" = ["docs/guide.md"]
+"share/etools/docs/examples" = ["docs/examples/*.dbc", "docs/examples/*.etlog", "docs/examples/*.proto"]
 
 [tool.ruff]
 line-length = 100

@@ -309,3 +309,22 @@ def comm_index_for_map(map_index: int) -> int:
         return TPDO_COMM_BASE + n - 1
     return 0
 
+
+def matches_sdo(request: bytes, reply: bytes, object_id: bytes) -> bool:
+    """Never combine CAN frames or accept another object's acknowledgement."""
+    if len(reply) != 8:
+        return False
+    cmd = reply[0]
+    if cmd == SDO_ABORT:
+        return reply[1:4] == object_id
+    if request[0] in (0x60, 0x70):
+        return (
+            cmd >> 5 == 0
+            and (cmd & 0x10) == (request[0] & 0x10)
+            and (bool(cmd & 1) or not cmd & 0x0E)
+        )
+    if reply[1:4] != object_id:
+        return False
+    if request[0] == 0x40:
+        return cmd in (0x40, 0x41, 0x42, 0x43, 0x47, 0x4B, 0x4F)
+    return cmd == 0x60

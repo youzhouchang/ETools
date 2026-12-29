@@ -289,23 +289,6 @@ QComboBox QAbstractScrollArea {{
     border: none;
 }}
 
-QCheckBox {{
-    spacing: 6px;
-    color: {text_dim};
-    font-size: 12px;
-}}
-QCheckBox::indicator {{
-    width: 14px;
-    height: 14px;
-    border-radius: 3px;
-    border: 1px solid {border};
-    background: {bg_input};
-}}
-QCheckBox::indicator:checked {{
-    background: {accent};
-    border-color: {accent};
-}}
-
 QProgressBar {{
     background: {bg_input};
     border: 1px solid {border};
@@ -328,6 +311,37 @@ QPlainTextEdit#logView {{
     font-family: "Cascadia Code", "Consolas", "JetBrains Mono", monospace;
     font-size: 11px;
     padding: 6px;
+}}
+
+/* Monospaced communication surfaces. Keep script and generic log editors separate. */
+QPlainTextEdit#logView[ioPane="true"], QPlainTextEdit#txInput, QLineEdit#txInput {{
+    font-family: "JetBrains Mono", "Cascadia Mono", "Menlo", "Consolas", "DejaVu Sans Mono";
+    font-size: 13px;
+    background: {io_base};
+    color: {io_ink};
+    border: 1px solid {io_edge};
+    border-radius: 7px;
+    padding: 8px 10px;
+    selection-background-color: {io_selection};
+    selection-color: {io_selected};
+}}
+QPlainTextEdit#logView[ioPane="true"][eyeCare="true"] {{
+    background: {io_soft};
+    border-color: {io_soft_edge};
+}}
+QPlainTextEdit#txInput, QLineEdit#txInput {{
+    padding: 4px 9px;
+    background: {io_input};
+    border-left: 3px solid {io_tx};
+}}
+QPlainTextEdit#logView[ioPane="true"]:focus,
+QPlainTextEdit#txInput:focus, QLineEdit#txInput:focus {{
+    border-color: {accent};
+}}
+QLineEdit#txInput:disabled, QPlainTextEdit#txInput:disabled {{
+    background: {bg_panel};
+    color: {text_dim};
+    border-color: {border};
 }}
 
 QTextBrowser, QTextEdit {{
@@ -602,6 +616,40 @@ QPushButton#trafficBadgeClear:pressed {{
     color: {on_accent};
     background: {accent};
 }}
+QDialog#activityDialog QTableView, QDialog#activityDialog QTreeWidget {{
+    background-color: {log_bg};
+    alternate-background-color: {bg_panel};
+    color: {text};
+    selection-background-color: {accent};
+    selection-color: {on_accent};
+    border: 1px solid {border};
+    border-radius: 5px;
+}}
+QDialog#activityDialog QHeaderView::section {{
+    background: {bg_input};
+    color: {text_dim};
+    padding: 7px 4px;
+    border: none;
+    border-right: 1px solid {border};
+    font-weight: 600;
+}}
+QDialog#activityDialog QTreeWidget::item {{
+    min-height: 34px;
+    padding-left: 6px;
+}}
+QDialog#activityDialog QTreeWidget QPushButton {{
+    margin: 3px 8px;
+}}
+QLabel#connectionNote {{
+    color: {text_dim};
+    background: {bg_input};
+    border-left: 3px solid {border};
+    padding: 6px 8px;
+    border-radius: 3px;
+}}
+QLabel#connectionNote[tone="online"] {{ border-left-color: {success}; color: {text}; }}
+QLabel#connectionNote[tone="waiting"] {{ border-left-color: {warning}; color: {text}; }}
+QLabel#connectionNote[tone="error"] {{ border-left-color: {danger}; color: {text}; }}
 QLabel#mutedLabel {{
     color: {text_muted};
     font-size: 11px;
@@ -612,6 +660,31 @@ QLabel#statusTask {{
 }}
 /* Card fill and the single outline are painted by DashCard. A stylesheet
    border-radius on this native board clips the frame and doubles the left edge. */
+QPushButton#dashMode {{
+    background: transparent;
+    color: {text_dim};
+    border: 1px solid {border};
+    padding: 4px 14px;
+    border-radius: 6px;
+}}
+QPushButton#dashMode:hover, QPushButton#dashMode:focus {{
+    border-color: {accent};
+    color: {text};
+}}
+QPushButton#dashMode:checked {{
+    background: {accent};
+    color: {on_accent};
+    border-color: {accent};
+    font-weight: 600;
+}}
+QPushButton#dashHold:checked {{
+    color: {text};
+    border-color: {warning};
+}}
+QLabel#dashStart {{
+    font-size: 19px;
+    font-weight: 600;
+}}
 QWidget#dashBoard {{
     background: {bg};
 }}
@@ -620,8 +693,8 @@ QLabel#dashCaption {{
     border: none;
     padding: 2px 2px 0 2px;
     font-weight: 600;
-    font-size: 12px;
-    color: {text_dim};
+    font-size: 14px;
+    color: {text};
 }}
 QLabel#dashFoot {{
     background: transparent;
@@ -704,7 +777,11 @@ QCheckBox::indicator {{
     border-radius: 3px;
     background: {bg_input};
 }}
+QCheckBox::indicator:focus {{
+    border-color: {accent};
+}}
 QCheckBox::indicator:checked {{
+    image: url({check_url});
     background: {accent};
     border-color: {accent};
 }}

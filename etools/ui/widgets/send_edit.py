@@ -20,6 +20,7 @@ class SendEdit(QPlainTextEdit):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("txInput")
         self._fitting = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setPlaceholderText("")
@@ -45,8 +46,10 @@ class SendEdit(QPlainTextEdit):
             return
         self._fitting = True
         try:
-            line = max(self.fontMetrics().lineSpacing(), 16)
-            frame = self.frameWidth() * 2 + 8
+            line = max(self.fontMetrics().lineSpacing(), self.fontMetrics().height(), 16)
+            # QFrame.frameWidth includes the wider left accent. Only count vertical insets.
+            margins = self.contentsMargins()
+            frame = margins.top() + margins.bottom() + int(2 * self.document().documentMargin()) + 2
             cap = line * _MAX_LINES + frame
             width = max(1, self.viewport().width())
             self.document().setTextWidth(width)

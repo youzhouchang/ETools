@@ -129,6 +129,7 @@ class DashCanvas(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.monitor = False
         self._items: list[DashWidget] = []
         self._cards: list[DashCard] = []
         self._press: QPoint | None = None
@@ -146,8 +147,16 @@ class DashCanvas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumHeight(CELL_HEIGHT * 8)
         self._notice = QLabel(tr("dash.empty"), self)
-        self._notice.setObjectName("hint")
         self._notice.setWordWrap(True)
+        self._notice.setAlignment(Qt.AlignCenter)
+        self._notice.setObjectName("dashStart")
+        self.help = QLabel(self)
+        self.help.setAlignment(Qt.AlignCenter)
+        self.help.setObjectName("hint")
+        self.help.setWordWrap(True)
+        self.start = QPushButton(self)
+        self.start.setObjectName("accent")
+        self.open_layout = QPushButton(self)
         self._hint = QWidget(self)
         self._hint.setObjectName("dashDropHint")
         self._hint.hide()
@@ -207,6 +216,17 @@ class DashCanvas(QWidget):
         if card is None:
             return False
         kind = event.type()
+        if self.monitor:
+            if (kind == QEvent.Type.MouseButtonPress and event.button() == Qt.LeftButton) or (
+                kind == QEvent.Type.KeyPress and event.key() in (Qt.Key_Space, Qt.Key_Return)
+            ):
+                index = self._index_of(card)
+                if index >= 0:
+                    card.setFocus(Qt.MouseFocusReason)
+                    self.highlight(index)
+                    self.selected.emit(index)
+                return True
+            return False
         if kind in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
             pos = self.mapFromGlobal(watched.mapToGlobal(event.position().toPoint()))
             self._preview(event, pos)
@@ -224,7 +244,33 @@ class DashCanvas(QWidget):
             return self._caption_event(card, event)
         return False
 
+    def set_monitor(self, active):
+        self.monitor = active
+        self.setAcceptDrops(not active)
+        self.relayout()
+
     def relayout(self) -> None:
+        for card in self._cards:
+            card.grip.setVisible(not self.monitor)
+            card.caption.setCursor(Qt.PointingHandCursor if self.monitor else Qt.OpenHandCursor)
+            card.setCursor(Qt.PointingHandCursor if self.monitor else Qt.ArrowCursor)
+            card.setAcceptDrops(not self.monitor)
+        for widget in (self.help, self.start, self.open_layout):
+            widget.setVisible(not self._cards)
+        if self.monitor and self._cards:
+            self._notice.hide()
+            columns = min(len(self._cards), max(1, self.width() // 274), 5)
+            rows = (len(self._cards) + columns - 1) // columns
+            cell = max(234, min(398, self.height() // rows))
+            self.setMinimumHeight(rows * 234)
+            for index, card in enumerate(self._cards):
+                row, col = divmod(index, columns)
+                left = col * self.width() // columns
+                right = (col + 1) * self.width() // columns
+                card.setGeometry(
+                    left + INSET, row * cell + INSET, right - left - 2 * INSET, cell - 2 * INSET
+                )
+            return
         rows = 1
         bottom = 0
         for card in self._cards:
@@ -235,13 +281,18 @@ class DashCanvas(QWidget):
                 continue
             card.setGeometry(*self._rect(spec.row, spec.col, spec.row_span, spec.col_span))
             bottom = max(bottom, card.geometry().bottom())
-        height = max(rows * CELL_HEIGHT, bottom + INSET)
+        height = max(rows * CELL_HEIGHT, bottom + INSET) if self._cards else 190
         if self.minimumHeight() != height:
             self.setMinimumHeight(height)
         if self._cards:
             self._notice.hide()
         else:
-            self._notice.setGeometry(12, 12, max(40, self.width() - 24), 48)
+            x = self.width() // 2
+            y = max(50, self.height() // 2 - 38)
+            self._notice.setGeometry(12, y - 40, max(40, self.width() - 24), 40)
+            self.help.setGeometry(16, y + 2, max(40, self.width() - 32), 54)
+            self.start.setGeometry(x - 174, y + 68, 186, 36)
+            self.open_layout.setGeometry(x + 24, y + 68, 150, 36)
             self._notice.show()
             self._notice.raise_()
 
@@ -262,6 +313,7 @@ class DashCanvas(QWidget):
 
     def _make_card(self, spec: DashWidget) -> DashCard:
         card = DashCard(spec, self)
+        card.set_channel(len(self._cards))
         card.caption.setCursor(Qt.CursorShape.OpenHandCursor)
         card.setAcceptDrops(True)
         card.installEventFilter(self)
@@ -282,6 +334,7 @@ class DashCanvas(QWidget):
         old.deleteLater()
         card = self._make_card(self._items[index])
         self._cards[index] = card
+        card.set_channel(index)
         if index == self._selected_index:
             card.set_selected(True)
         self.relayout()

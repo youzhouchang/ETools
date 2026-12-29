@@ -13,12 +13,14 @@ from etools.core.capture_buffer import KIND_RX, CaptureBuffer
 from etools.core.mcp_jobs import FAILED, JobManager
 from etools.core.mcp_paths import PathPolicy
 from etools.core.mcp_server import ToolError
+from etools.core.mcp_sessions import Sessions, current_agent
 from etools.core.probe_io import PROBE_LOCK
 from etools.i18n import tr
 
 #: Links backed by a TrafficView capture, plus the probe streams.
-TRAFFIC_SOURCES = ("serial", "ethernet", "mqtt", "can", "rtt", "swo")
-LINK_SOURCES = ("serial", "ethernet", "mqtt", "can", "terminal")
+SERIAL_SOURCES = ("serial", *(f"serial{i}" for i in range(2, 9)))
+TRAFFIC_SOURCES = (*SERIAL_SOURCES, "ethernet", "mqtt", "can", "rtt", "swo")
+LINK_SOURCES = (*SERIAL_SOURCES, "ethernet", "mqtt", "can", "terminal")
 PAGE_ATTR = {
     "serial": "serial_page",
     "ethernet": "ethernet_page",
@@ -52,6 +54,7 @@ class McpContext:
         jobs: JobManager | None = None,
         errors: Any = None,
     ) -> None:
+        self.sessions = Sessions()
         self.window = window
         self.pump = pump
         self._capture = capture
@@ -70,7 +73,32 @@ class McpContext:
         try:
             return self.pump.submit(fn, timeout)
         except TimeoutError as exc:
-            raise ToolError("ETools window did not respond in time (busy dialog?)") from exc
+            raise ToolError(
+                "ETools window did not respond in time (check device state before retrying)"
+            ) from exc
+
+    def serial_write(self, page, data: bytes) -> int:
+        """Only the MCP worker waits for driver completion and GUI capture."""
+        actor = current_agent.get()
+
+        def submit():
+            self.require_control()
+            if actor:
+                self.sessions.validate(actor, page.connection_key())
+            future = page.enqueue_write(data)
+            if future is not None:
+                self.sessions.track_write(page.tool_id, future)
+            return future
+
+        future = self.gui(submit)
+        if future is None:
+            raise ToolError("serial port is not open, busy or TX queue full")
+        try:
+            return future.result(timeout=30)
+        except TimeoutError as exc:
+            raise ToolError("serial write still pending; check status before retrying") from exc
+        except RuntimeError as exc:
+            raise ToolError(str(exc)) from exc
 
     def wait(self, ready: Callable[[], bool], timeout: float, interval: float = 0.1) -> bool:
         """Poll *ready* on the GUI thread until it is true or *timeout* passes."""
@@ -110,6 +138,13 @@ class McpContext:
             )
 
     def page(self, source: str) -> Any:
+        if source in SERIAL_SOURCES[1:]:
+            page = self.window.activity.pages.get(source)
+            if page is None:
+                raise ToolError(
+                    f"{source} missing. Use get_overview or serial_open with source and port."
+                )
+            return page
         return getattr(self.window, PAGE_ATTR[source])
 
     def buffer(self, source: str) -> CaptureBuffer:
@@ -293,7 +328,11 @@ def collect_rx(
     cursor = after_seq
     last_rx = 0.0
     while True:
-        records, _lost = buf.read(cursor, 1000, [KIND_RX])
+        records, lost = buf.read(cursor, 1000, [KIND_RX])
+        if lost:
+            raise ToolError(
+                "Capture overflow after transmission. Check device state before retrying."
+            )
         if records:
             for record in records:
                 cursor = record.seq

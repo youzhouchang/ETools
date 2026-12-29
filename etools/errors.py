@@ -53,6 +53,8 @@ def describe_error(exc: BaseException) -> str:
     """
     if isinstance(exc, OSError) and not isinstance(exc, socket.gaierror):
         text = exc.strerror or str(exc) or type(exc).__name__
+        if isinstance(text, bytes):  # libusb can return a raw C error string.
+            text = text.decode(errors="replace")
         code = errno.errorcode.get(exc.errno) if isinstance(exc.errno, int) else None
         if code and code not in text:
             text = f"{text} ({code})"

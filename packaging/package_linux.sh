@@ -145,6 +145,7 @@ if [[ ! -x "$APP_BIN" ]]; then
   echo "FAIL: ${APP_BIN} not found" >&2
   exit 1
 fi
+PATH=/nonexistent "$APP_BIN" --self-test-protobuf || { echo "Bundled Protobuf self-test failed" >&2; exit 1; }
 echo "      OK: ${APP_BIN}"
 
 RELEASE_DIR="${ROOT}/dist/release"
@@ -252,7 +253,7 @@ ln -sf "/opt/etools/${APP_NAME}" "${DEB_ROOT}/usr/bin/etools"
 SIZE_KB=$(du -sk "${DEB_ROOT}/opt" | awk '{print $1}')
 cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: etools
-Version: ${VERSION}
+Version: ${VERSION/-rc./~rc.}
 Section: devel
 Priority: optional
 Architecture: ${DEB_ARCH}

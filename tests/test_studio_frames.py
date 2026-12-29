@@ -73,6 +73,8 @@ def test_hex_struct_template_and_split_header():
 
 
 def test_script_plot_opens_the_serial_plot(qapp):
+    from PySide6.QtCore import QEvent
+
     from etools.ui.tools.serial_page import SerialPage
 
     page = SerialPage()
@@ -82,6 +84,10 @@ def test_script_plot_opens_the_serial_plot(qapp):
     assert not page.section_tabs._stack.isHidden()
     assert page.work_tabs.currentIndex() == 0
     assert list(page.studio.plot._series["f1"]) == [1.0]
+    # Dispose the timer-owning page before another test repolishes the application.
+    page.shutdown()
+    page.deleteLater()
+    qapp.sendPostedEvents(page, QEvent.Type.DeferredDelete)
 
 
 def test_script_frames_draw_without_opening_the_section(qapp):

@@ -245,3 +245,84 @@ def test_lua_add_accepts_look_options(qapp, monkeypatch):
     with pytest.raises(ValueError):
         page.lua_add({"type": "gauge", "scale": float("inf")})
     page.close()
+
+
+@pytest.fixture
+def monitor(qapp, monkeypatch):
+    import etools.ui.tools.dashboard_page as dash_mod
+
+    monkeypatch.setattr(dash_mod, "save_tool_prefs", lambda *_a, **_k: None)
+    monkeypatch.setattr(dash_mod, "load_tool_prefs", lambda *_a, **_k: {})
+    page = dash_mod.DashboardPage()
+    page.resize(1080, 720)
+    page.show()
+    page.canvas.start.click()
+    qapp.processEvents()
+    yield page
+    page.shutdown()
+    page.close()
+    page.deleteLater()
+    qapp.processEvents()
+
+
+def test_monitor_layout_is_non_destructive(monitor, qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    page = monitor
+    original = project_to_json(page._items)
+    assert len(page.canvas.cards) == 3 and page.canvas.monitor
+    assert page.splitter.widget(0).isHidden()
+    page._show_frame({"x": 1, "y": 2, "z": 3})
+    card = page.canvas.cards[1]
+    QTest.mouseClick(card, Qt.LeftButton)
+    assert page.trend.card is card and card.samples[-1][1] == 2
+    QTest.keyClick(page.canvas.cards[2], Qt.Key_Space)
+    assert page.trend.card is page.canvas.cards[2]
+    page.resize(720, 520)
+    qapp.processEvents()
+    assert not page.canvas.cards[0].geometry().intersects(card.geometry())
+    assert not card.grip.isVisible()
+    page.view_btn.click()
+    qapp.processEvents()
+    assert card.grip.isVisible() and not page.trend.isVisible()
+    assert original == project_to_json(page._items)
+
+
+def test_monitor_hold_and_dropouts(monitor):
+    page = monitor
+    card = page.canvas.cards[0]
+    assert card.freshness(0, False) == "wait"
+    page._show_frame({"v": 3.3})
+    stamp = card.last_sample
+    page.hold_btn.click()
+    for n in range(200):
+        page._show_frame({"v": n})
+    assert card.freshness(stamp + 4, True) == "held"
+    assert len(card.samples) == 1 and card.samples[-1][1] == 3.3
+    page.hold_btn.click()
+    assert len(card.samples) == 2 and card.samples[-1][1] == 199
+    assert card.freshness(card.last_sample + 4, False) == "stale"
+    page.lua_source("protocol")
+    assert not page.canvas.cards[0].samples
+
+
+def test_monitor_protocol_scaling_and_bounded_trace(monitor):
+    page = monitor
+    page.lua_source("protocol")
+    page._items[0].bind = "A.mv"
+    page._items[0].scale = 0.001
+    page._items[0].warn_high = 3
+    page._items[1].bind = "B.mv"
+    page._rebuild()
+    a, b = page.canvas.cards[:2]
+    for n in range(401):
+        page.protocol_frame({"A.mv": 3000 + n})
+    assert a.level == "warn" and a.samples[-1][1] == pytest.approx(3.4)
+    assert len(a.samples) == 300 and b.last_sample is None
+    page.trend.cursor_x = 155
+    page.trend.grab()
+    a.samples.clear()
+    for stamp in (1, 9, 20):
+        a.push({"A.mv": 3000}, stamp)
+    page.trend.grab()

@@ -175,6 +175,7 @@ class CallRecord:
     ms: int
     arguments: str
     summary: str
+    agent: str = "main"
 
 
 class McpProtocol:
@@ -193,6 +194,7 @@ class McpProtocol:
         self.version = version
         self.instructions = instructions
         #: Returns ``""`` to allow a call, otherwise the refusal message.
+        self.resolve_session = None
         self._authorize = authorize
         self._on_call = on_call
 
@@ -208,7 +210,7 @@ class McpProtocol:
             return None  # a response to a request we never sent
         if not isinstance(method, str):
             return self._error(message.get("id"), INVALID_REQUEST, "method must be a string")
-        params = message.get("params") or {}
+        params = message.get("params", {})
         if not isinstance(params, dict):
             return self._error(message.get("id"), INVALID_PARAMS, "params must be an object")
         if not has_id:
@@ -255,7 +257,7 @@ class McpProtocol:
 
     def _call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments", {})
         if not isinstance(name, str):
             raise _RpcError(INVALID_PARAMS, "tool name is required")
         if not isinstance(args, dict):
@@ -289,7 +291,10 @@ class McpProtocol:
             text = _render(value)
             ok = True
             summary = text[:120].replace("\n", " ")
-            return _tool_result(text)
+            reply = _tool_result(text)
+            if isinstance(value, dict) and len(text) <= MAX_RESULT_CHARS:
+                reply["structuredContent"] = json.loads(text)
+            return reply
         finally:
             if self._on_call is not None:
                 try:
@@ -388,13 +393,18 @@ class _Handler(BaseHTTPRequestHandler):
         if path not in (ENDPOINT, "/"):
             self._send(404)
             return False
+        self.protocol = self.server.protocol
         token = self.server.token
         if token:
             header = self.headers.get("Authorization", "")
             given = header[7:].strip() if header.lower().startswith("bearer ") else ""
             if not hmac.compare_digest(given.encode(), token.encode()):
-                self._send(401)
-                return False
+                resolve = self.protocol.resolve_session
+                scoped = resolve(given) if resolve else None
+                if scoped is None:
+                    self._send(401)
+                    return False
+                self.protocol = scoped
         return True
 
     # -- verbs ----------------------------------------------------------
@@ -422,7 +432,7 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
             return
-        proto = self.server.protocol
+        proto = self.protocol
         if isinstance(message, list):
             replies = [r for r in (proto.handle(m) for m in message) if r is not None]
             if replies:

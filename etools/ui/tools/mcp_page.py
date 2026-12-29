@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -134,6 +135,18 @@ class McpPage(ToolPage):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(8)
 
+        row = QHBoxLayout()
+        self.agent_combo = QComboBox()
+        self.agent_combo.addItem("", None)
+        self.add_agent = QPushButton()
+        self.revoke_agent = QPushButton()
+        row.addWidget(self.agent_combo, 1)
+        row.addWidget(self.add_agent)
+        row.addWidget(self.revoke_agent)
+        lay.addLayout(row)
+        self.agent_combo.currentIndexChanged.connect(self._agent_changed)
+        self.add_agent.clicked.connect(self._add_agent)
+        self.revoke_agent.clicked.connect(self._revoke_agent)
         self.connect_hint = QLabel()
         self.connect_hint.setObjectName("hint")
         self.connect_hint.setWordWrap(True)
@@ -202,7 +215,7 @@ class McpPage(ToolPage):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
-        self.activity_table = QTableWidget(0, 5)
+        self.activity_table = QTableWidget(0, 6)
         self._style_table(self.activity_table)
         lay.addWidget(self.activity_table, 1)
         row = QHBoxLayout()
@@ -322,12 +335,91 @@ class McpPage(ToolPage):
             warning = ""
         self.warn.setText(warning)
         self.warn.setVisible(control)
+        if service:
+            for index in range(self.agent_combo.count() - 1, 0, -1):
+                if self.agent_combo.itemData(index) not in service.sessions.agents:
+                    self.agent_combo.removeItem(index)
+        active = self._selected_agent() is not None
+        self.add_agent.setEnabled(bool(service and service.settings.require_token))
+        self.revoke_agent.setEnabled(active)
+        self.new_token_btn.setEnabled(not active)
         self.url_edit.setText(service.url if service else "")
         self._refresh_token()
         self._refresh_snippet()
         self.notify_state()
 
+    def _selected_agent(self):
+        if self._service:
+            return self._service.sessions.agents.get(self.agent_combo.currentData())
+        return None
+
+    def _agent_changed(self):
+        self._token_visible = False
+        self._refresh()
+        self._fill_tools()
+
+    def _add_agent(self):
+        from etools.core.mcp_server import ToolError
+        from etools.core.mcp_sessions import PROFILES
+        from etools.ui.mcp_common import SERIAL_SOURCES
+
+        service = self._service
+        name, ok = QInputDialog.getText(self, tr("mcp.agent_add"), tr("mcp.agent_name"))
+        if not ok:
+            return
+        profiles = list(PROFILES)
+        choices = [tr("mcp.profile_" + key) for key in profiles]
+        choice, ok = QInputDialog.getItem(
+            self, tr("mcp.agent_add"), tr("mcp.agent_profile"), choices, 0, False
+        )
+        if not ok:
+            return
+        profile = profiles[choices.index(choice)]
+        source = port = ""
+        if profile == "serial":
+            pages = service.context.window.activity.pages
+            options = {
+                f"{s} · {pages[s].mcp_status()['port']}": s
+                for s in SERIAL_SOURCES
+                if s in pages and pages[s].is_open
+            }
+            if not options:
+                toast(tr("mcp.agent_no_port"))
+                return
+            selected, ok = QInputDialog.getItem(
+                self, tr("mcp.agent_add"), tr("mcp.agent_port"), list(options), 0, False
+            )
+            if not ok:
+                return
+            source = options[selected]
+            if source not in pages or not pages[source].is_open:
+                toast(tr("mcp.agent_no_port"))
+                return
+            port = pages[source].mcp_status()["port"]
+            if selected != f"{source} · {port}":
+                toast(tr("mcp.agent_no_port"))
+                return
+        try:
+            agent = service.sessions.issue(name.strip(), profile, source, port, service)
+        except ToolError as exc:
+            toast(str(exc))
+            return
+        label = f"{agent.name} · {choice}"
+        if source:
+            label += f" · {selected}"
+        self.agent_combo.addItem(label, agent.name)
+        self.agent_combo.setCurrentIndex(self.agent_combo.count() - 1)
+
+    def _revoke_agent(self):
+        agent = self._selected_agent()
+        if agent:
+            self._service.sessions.revoke(agent.name)
+            self._refresh()
+
     def _token_text(self) -> str:
+        agent = self._selected_agent()
+        if agent:
+            return agent.token
         return self._service.token if self._service else ""
 
     def _refresh_token(self) -> None:
@@ -349,15 +441,24 @@ class McpPage(ToolPage):
         if service is None:
             return
         kind = str(self.client_combo.currentData())
-        self.snippet.setPlainText(client_snippet(kind, service.url, service.token))
-        self.client_note.setText(tr("mcp.stdio_note") if kind == "stdio" else "")
-        self.client_note.setVisible(kind == "stdio")
+        token = self._token_text()
+        self.snippet.setPlainText(
+            client_snippet(kind, service.url, "***" if token and not self._token_visible else token)
+        )
+        notes = []
+        if kind == "stdio":
+            notes.append(tr("mcp.stdio_note"))
+        if token:
+            notes.append(tr("mcp.codex_note" if kind == "codex" else "mcp.copy_note"))
+        self.client_note.setText(" ".join(notes))
+        self.client_note.setVisible(bool(notes))
 
     def _fill_tools(self) -> None:
         service = self._service
         if service is None:
             return
-        tools = service.tools()
+        agent = self._selected_agent()
+        tools = agent.protocol.registry.all() if agent else service.tools()
         self.tools_table.setRowCount(len(tools))
         for row, tool in enumerate(tools):
             access = {
@@ -377,6 +478,7 @@ class McpPage(ToolPage):
     def _toggle_token_visible(self) -> None:
         self._token_visible = not self._token_visible
         self._refresh_token()
+        self._refresh_snippet()
 
     @staticmethod
     def _copy(text: str) -> None:
@@ -389,7 +491,13 @@ class McpPage(ToolPage):
             self._copy(token)
 
     def _copy_snippet(self) -> None:
-        self._copy(self.snippet.toPlainText())
+        service = self._service
+        if service is not None:
+            self._copy(
+                client_snippet(
+                    str(self.client_combo.currentData()), service.url, self._token_text()
+                )
+            )
 
     def _regenerate_token(self) -> None:
         service = self._service
@@ -406,7 +514,9 @@ class McpPage(ToolPage):
         table.insertRow(0)
         stamp = time.strftime("%H:%M:%S", time.localtime(record.time))
         result = tr("mcp.result.ok") if record.ok else tr("mcp.result.fail")
-        for col, text in enumerate((stamp, record.tool, result, str(record.ms), record.arguments)):
+        for col, text in enumerate(
+            (stamp, record.tool, result, str(record.ms), record.agent, record.arguments)
+        ):
             item = QTableWidgetItem(text)
             if col == 2 and not record.ok:
                 item.setForeground(Qt.GlobalColor.red)
@@ -453,6 +563,9 @@ class McpPage(ToolPage):
         self.local_hint.setText(tr("mcp.local_only"))
         for index, key in enumerate(("mcp.tab.connect", "mcp.tab.tools", "mcp.tab.activity")):
             self.tabs.setTabText(index, tr(key))
+        self.agent_combo.setItemText(0, tr("mcp.agent_main"))
+        self.add_agent.setText(tr("mcp.agent_add"))
+        self.revoke_agent.setText(tr("mcp.agent_revoke"))
         self.connect_hint.setText(tr("mcp.connect_hint"))
         self.lbl_url.setText(tr("mcp.url"))
         self.lbl_token.setText(tr("mcp.token"))
@@ -472,6 +585,7 @@ class McpPage(ToolPage):
                 tr("mcp.col.tool"),
                 tr("mcp.col.result"),
                 tr("mcp.col.ms"),
+                "Agent",
                 tr("mcp.col.args"),
             ]
         )

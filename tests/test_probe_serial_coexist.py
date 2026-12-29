@@ -291,3 +291,16 @@ def test_scan_waits_for_a_running_probe_job_and_then_reuses_the_last_list():
     finally:
         release.set()
         thread.join()
+
+
+def test_driver_refuses_wrong_probe_before_open(monkeypatch):
+    class WrongProbe(_Helper):
+        def session_with_chosen_probe(self, **kwargs):
+            session = super().session_with_chosen_probe(**kwargs)
+            session.probe.unique_id = "ID12"
+            return session
+
+    helper = WrongProbe([])
+    driver, result = _connect(monkeypatch, helper)
+    assert not result.ok and not driver.connected
+    assert helper.sessions[0].closed and not helper.sessions[0].is_open

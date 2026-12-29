@@ -289,6 +289,7 @@ class SwvPanel(QWidget):
         self._views.clear()
         ph = QPlainTextEdit()
         ph.setObjectName("logView")
+        ph.setProperty("ioPane", True)
         ph.setReadOnly(True)
         ph.setPlaceholderText(_tr("swv.placeholder"))
         self.tabs.addTab(ph, _tr("swv.port_tab_none"))
@@ -351,6 +352,7 @@ class SwvPanel(QWidget):
         for p in sorted(ports):
             view = QPlainTextEdit()
             view.setObjectName("logView")
+            view.setProperty("ioPane", True)
             view.setReadOnly(True)
             view.setMaximumBlockCount(MAX_VIEW_LINES)
             TextStyler(view).bind("swo.view")

@@ -1,6 +1,7 @@
 """Per-tool UI string catalogs."""
 
 from etools.i18n_catalog import (
+    activity,
     can,
     common,
     ethernet,
@@ -21,6 +22,7 @@ CATALOGS = (
     flashtools,
     serial,
     ethernet,
+    activity,
     can,
     terminal,
     script,

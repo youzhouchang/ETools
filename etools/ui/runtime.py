@@ -235,6 +235,9 @@ class TaskManager(QObject):
         runner.start(fn, ok, fail, cancel, cancelled)
         return True
 
+    def running_ids(self) -> list[str]:
+        return [key for key, info in self._tasks.items() if info.runner.busy]
+
     def any_running(self) -> bool:
         return any(info.runner.busy for info in self._tasks.values())
 

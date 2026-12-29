@@ -13,7 +13,8 @@ from etools.ui.password_memory import PasswordMemory
 from etools.ui.runtime import OpRunner
 from etools.ui.shell import ToolActionSpec
 from etools.ui.tool_prefs import load_tool_prefs, save_tool_prefs
-from etools.ui.tools.base import ToolPage
+from etools.ui.tools.base import LinkToolPage
+from etools.ui.tools.link_controller import LinkState
 from etools.ui.widgets.traffic_view import TrafficView
 
 
@@ -22,7 +23,7 @@ class _Relay(QObject):
     failed = Signal(str)
 
 
-class MqttPage(ToolPage):
+class MqttPage(LinkToolPage):
     tool_id = "mqtt"
     tool_title_key = "tool.mqtt"
 
@@ -87,6 +88,7 @@ class MqttPage(ToolPage):
 
         row = QHBoxLayout()
         self.payload = QLineEdit()
+        self.payload.setObjectName("txInput")
         self.payload.setFixedHeight(28)
         self.payload.setPlaceholderText(tr("mqtt.payload"))
         self.pub_btn = QPushButton(tr("mqtt.publish"))
@@ -214,6 +216,7 @@ class MqttPage(ToolPage):
         password = self.password.text()
         self.pass_memory.remember_now()
         self.conn_btn.setEnabled(False)
+        self.link.transition(LinkState.OPENING)
         self.traffic.append_status(tr("connection.connecting"))
 
         def work() -> None:
@@ -228,6 +231,9 @@ class MqttPage(ToolPage):
 
         def opened(_result=None) -> None:
             self.conn_btn.setEnabled(True)
+            if self.link.state == LinkState.FAILED:
+                self._link.close()
+                return
             self._set_open(True)
             self.traffic.append_status(tr("mqtt.opened", host=host, port=port))
             self._persist()
@@ -236,8 +242,7 @@ class MqttPage(ToolPage):
 
         def failed(message: str) -> None:
             self.conn_btn.setEnabled(True)
-            self._set_open(False)
-            self.traffic.append_status(tr("mqtt.err", err=message))
+            self._on_error(message)
 
         self._runner.start(work, opened, failed)
 
@@ -274,4 +279,5 @@ class MqttPage(ToolPage):
 
     def _on_error(self, message: str) -> None:
         self._set_open(False)
+        self.link.transition(LinkState.FAILED, message)
         self.traffic.append_status(tr("mqtt.err", err=message))

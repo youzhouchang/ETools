@@ -11,6 +11,90 @@ from etools.core import script_store
 
 #: name -> source
 SAMPLES: dict[str, str] = {
+    "DeteXLight_读取状态": """-- 先在 Protobuf 页选择 DeteXLight.proto，串口页连接 115200 8N1。
+-- 仅读取一次状态。脚本运行时请暂停其他轮询，确保只有一条请求在途。
+local pb, serial = etools.protobuf, etools.serial
+assert(serial.opened(), "Open the DeteXLight serial port first")
+local prefix = "detex.light.v1."
+local request = pb.encode(prefix.."Request", "seq: 1 get { target: GET_TARGET_STATUS }")
+local wire = pb.detex_wrap(request)
+local u = etools.util
+serial.recv(65536) -- 清理本脚本的历史收包缓存，不清除时间轴
+assert(serial.write(u.unhex(wire)), "Serial queue busy")
+local buf = ""
+for i=1,100 do
+    etools.app.sleep(15)
+    buf = buf .. u.hex(serial.recv()):gsub(" ", "")
+    while #buf >= 10 do
+        local start = buf:find("A55A01", 1, true)
+        if not start then buf = buf:sub(-5); break end
+        buf = buf:sub(start)
+        if #buf < 10 then break end
+        local n = tonumber(buf:sub(9,10)..buf:sub(7,8),16)
+        if n < 1 or n > 512 then
+            buf = buf:sub(3)
+        elseif #buf < (n+9)*2 then break
+        else
+            local payload = pb.detex_unwrap(buf:sub(1,(n+9)*2))
+            buf = buf:sub((n+9)*2+1)
+            local msg = prefix.."DeviceMessage"
+            local values = pb.fields(msg,payload)
+            if values["response.seq"] == 1 then
+                print(pb.decode(msg,payload))
+                assert(not values["response.error"], "Device reported an error")
+                return
+            end
+        end
+    end
+end
+error("GET STATUS timeout")
+""",
+    "DeteXLight_batch": """-- 在 Protobuf 页选 DeteXLight.proto，启用 DeteXLight 预设并连接主串口。
+-- 每次只有一个 GET STATUS 在途。失败即停止，避免继续向异常设备发请求。
+local pb, serial = etools.protobuf, etools.serial
+assert(serial.opened(), "Open the DeteXLight serial port first")
+local prefix = "detex.light.v1."
+local function check_status(seq)
+    local request = pb.encode(prefix.."Request", "seq: "..seq.." get { target: GET_TARGET_STATUS }")
+    local wire = pb.detex_wrap(request)
+    local u = etools.util
+    serial.recv(65536) -- 清理本脚本的历史收包缓存，不清除时间轴
+    assert(serial.write(u.unhex(wire)), "Serial queue busy")
+    local buf = ""
+    for i=1,100 do
+        etools.app.sleep(15)
+        buf = buf .. u.hex(serial.recv()):gsub(" ", "")
+        while #buf >= 10 do
+            local start = buf:find("A55A01", 1, true)
+            if not start then buf = buf:sub(-5); break end
+            buf = buf:sub(start)
+            if #buf < 10 then break end
+            local n = tonumber(buf:sub(9,10)..buf:sub(7,8),16)
+            if n < 1 or n > 512 then
+                buf = buf:sub(3)
+            elseif #buf < (n+9)*2 then break
+            else
+                local payload = pb.detex_unwrap(buf:sub(1,(n+9)*2))
+                buf = buf:sub((n+9)*2+1)
+                local msg = prefix.."DeviceMessage"
+                local values = pb.fields(msg,payload)
+                if values["response.seq"] == seq then
+                    assert(not values["response.error"], "Device reported an error")
+                    assert(values["response.status.run_mode"],"Missing status")
+                    return "seq="..seq.." supply_mv="..tostring(values["response.status.supply_mv"])
+                end
+            end
+        end
+    end
+    error("GET STATUS timeout")
+end
+for seq=1,20 do
+    local ok = etools.test.case("GET STATUS #"..seq, function() return check_status(seq) end)
+    if not ok then break end
+    etools.app.sleep(50)
+end
+assert(etools.test.summary().failed==0, "GET STATUS failed")
+""",
     "0_入门教程": (
         "-- ETools Lua 入门\n"
         "-- 本脚本演示最常用的 API。先在串口/烧录等页连接设备，再点「运行」。\n"
@@ -227,13 +311,13 @@ SAMPLES: dict[str, str] = {
     "9_仪表盘与地图二次处理": (
         "-- 仪表盘 / 地图二次处理教程\n"
         "-- 数据流：串口/网络/MQTT 解析出的帧 -> etools.frames -> 脚本计算\n"
-        "--        -> etools.frames.publish{...}（来源 \"lua\"）-> 仪表盘 / 地图再次显示\n"
+        '--        -> etools.frames.publish{...}（来源 "lua"）-> 仪表盘 / 地图再次显示\n'
         "-- 前置：串口或网络页已打开，绘图解析能得到 speed、lat、lon 字段。\n"
         "--\n"
         "--   frames.recv(max, source)       取出排队的帧 { {source=, fields={...}, time=}, ... }\n"
         "--   frames.wait(timeout_ms, src)   等待一帧，超时返回 nil\n"
         "--   frames.latest(source)          各字段的最新值\n"
-        "--   frames.publish(fields)         发布处理结果，来源为 \"lua\"（不会回流到 recv）\n"
+        '--   frames.publish(fields)         发布处理结果，来源为 "lua"（不会回流到 recv）\n'
         "--   dash.widgets() / dash.values() 控件列表 / 控件当前显示值\n"
         "--   dash.source(name)              切换仪表盘数据源：any/serial/ethernet/mqtt/lua\n"
         "--   dash.push(fields)              只推给仪表盘显示（地图不接收）\n"

@@ -2,25 +2,107 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
 from etools import config as app_config
 from etools.core.diag_rules import diagnose_connection as run_rules
 from etools.core.log_tail import search_log
-from etools.core.mcp_server import ToolError
+from etools.core.mcp_server import ACCESS_CONTROL, ToolError
 from etools.core.probe_io import PROBE_LOCK
 from etools.core.serial_link import list_serial_ports
 from etools.ui.mcp_common import McpContext
+from etools.ui.mcp_tools_lab import event_view
 
 Adder = Callable[..., None]
 
 _LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"]
-_RUNNER_PAGES = ("serial_page", "ethernet_page", "can_page", "mqtt_page", "terminal_page")
 
 
 def register(ctx: McpContext, add: Adder) -> None:
     window = ctx.window
+
+    def timeline_read(args):
+        def snapshot():
+            timeline = window.activity.timeline
+            return tuple(timeline.events), timeline.seq, timeline.dropped
+
+        events, latest, dropped = ctx.gui(snapshot)
+        after = args.get("after_seq")
+        if after is not None and (after < 0 or after > latest):
+            raise ToolError("Invalid timeline cursor. Omit after_seq to read the latest events.")
+        limit = min(32, max(1, args.get("limit", 20)))
+        rows = [
+            e
+            for e in events
+            if e.seq > (after or 0)
+            and (not args.get("source") or e.source == args["source"])
+            and (not args.get("peer") or e.peer == args["peer"])
+        ]
+        more = after is not None and len(rows) > limit
+        rows = rows[-limit:] if after is None else rows[:limit]
+        first = events[0].seq if events else latest + 1
+        return {
+            "next_seq": rows[-1].seq if more else latest,
+            "has_more": more,
+            "dropped": dropped,
+            "data_lost_before_first": after is not None and after + 1 < first,
+            "events": [event_view(e) for e in rows],
+        }
+
+    add(
+        "timeline_read",
+        "Read the latest cross-link events and marks in host order, "
+        "or pass next_seq as after_seq (global timeline). Serial peer is the port path. "
+        "First 128 bytes per event.",
+        timeline_read,
+        {
+            "after_seq": {"type": "integer"},
+            "limit": {"type": "integer", "description": "1–32"},
+            "source": {"type": "string", "enum": ["serial", "can", "ethernet", "rtt", "mark"]},
+            "peer": {"type": "string"},
+        },
+    )
+
+    def dashboard_read(args):
+        def snapshot():
+            page = window.dashboard_page
+            cards = page.canvas.cards
+            now = time.monotonic()
+            start = max(0, args.get("offset", 0))
+            rows = []
+            for card in cards[start : start + 32]:
+                age = now - card.last_sample if card.last_sample is not None else None
+                rows.append(
+                    {
+                        "title": card.spec.title[:128],
+                        "bind": card.spec.bind[:128],
+                        "unit": card.spec.unit[:64],
+                        "value": card.samples[-1][1] if card.samples else None,
+                        "display": card._value.text()[:256],
+                        "level": card.level,
+                        "age_s": round(age, 3) if age is not None else None,
+                        "stale": age is None or age > card.STALE,
+                    }
+                )
+            end = start + len(rows)
+            return {
+                "source": page.lua_source(),
+                "paused": page.hold_btn.isChecked(),
+                "cards": rows,
+                "next_offset": end if end < len(cards) else None,
+            }
+
+        return ctx.gui(snapshot)
+
+    add(
+        "dashboard_read",
+        "Read displayed dashboard values after scaling, units and alarms. "
+        "Check paused and stale before interpreting. Up to 32 cards per page.",
+        dashboard_read,
+        {"offset": {"type": "integer"}},
+    )
 
     # ---- errors and logs ------------------------------------------------
 
@@ -101,25 +183,7 @@ def register(ctx: McpContext, add: Adder) -> None:
 
     def running_work() -> list[str]:
         """Names of everything currently using the probe or a long operation."""
-        busy: list[str] = []
-
-        def gui_part() -> list[str]:
-            names: list[str] = []
-            runner = getattr(window, "_runner", None)
-            if runner is not None and runner.busy:
-                names.append("Program tool operation")
-            manager = getattr(window, "task_manager", None)
-            if manager is not None:
-                names.extend(f"task {tid}" for tid in list(getattr(manager, "_tasks", {})))
-            for attr in _RUNNER_PAGES:
-                page = getattr(window, attr, None)
-                runner = getattr(page, "_runner", None)
-                if runner is not None and runner.busy:
-                    names.append(f"{attr.removesuffix('_page')} tool operation")
-            return names
-
-        busy.extend(ctx.gui(gui_part))
-        busy.extend(f"MCP job {j.id} ({j.label})" for j in ctx.jobs.running())
+        busy = ctx.gui(lambda: [row.name for row in window.activity.tasks()])
         if probe_busy():
             busy.append("debug probe in use")
         return busy
@@ -131,10 +195,15 @@ def register(ctx: McpContext, add: Adder) -> None:
         gui = ctx.gui(
             lambda: {
                 "script_running": bool(service.running),
+                "activities": [
+                    {"id": row.key, "name": row.name, "status": row.detail}
+                    for row in window.activity.tasks()
+                ],
                 "program_busy": bool(getattr(getattr(window, "_runner", None), "busy", False)),
             }
         )
         return {
+            "activities": gui["activities"],
             "script_running": gui["script_running"],
             "program_tool_busy": gui["program_busy"],
             "probe_locked": probe_busy(),
@@ -237,4 +306,5 @@ def register(ctx: McpContext, add: Adder) -> None:
         job_cancel,
         {"job_id": {"type": "string"}},
         ("job_id",),
+        ACCESS_CONTROL,
     )
