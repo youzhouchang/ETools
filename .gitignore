@@ -20,4 +20,5 @@ venv/
 !tests/**/*.hex
 # packaging helper dir at repo root only (do not ignore etools/ui/tools/)
 /tools/
+/packaging/etools.png
 squashfs-root/

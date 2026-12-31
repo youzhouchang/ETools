@@ -25,8 +25,10 @@ class Worker(QObject):
     """Runs a callable on a QThread; emits finished/failed from that thread."""
 
     finished = Signal(object)
-    failed = Signal(str)
     cancelled = Signal()
+    failed = Signal(str)
+    result: Any = None
+    error: str | None = None
 
     def __init__(self, fn: Callable[..., Any], cancel_event: threading.Event | None = None) -> None:
         super().__init__()
@@ -46,8 +48,6 @@ class Worker(QObject):
             params = list(inspect.signature(fn).parameters.values())
         except (TypeError, ValueError):
             return fn()
-        if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
-            return fn(self.cancel_event)
         for p in params:
             if p.kind not in (
                 inspect.Parameter.POSITIONAL_ONLY,
@@ -57,23 +57,44 @@ class Worker(QObject):
                 continue
             name = p.name.lower()
             if "cancel" in name or name in {"event", "stop", "abort", "stop_event"}:
-                return fn(self.cancel_event)
+                if p.kind is inspect.Parameter.POSITIONAL_ONLY:
+                    if p is params[0]:
+                        return fn(self.cancel_event)
+                    continue
+                return fn(**{p.name: self.cancel_event})
+        if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+            return fn(self.cancel_event)
         return fn()
 
     def run(self) -> None:
         try:
-            result = self._invoke()
+            self.result = self._invoke()
+            if self.cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                self.finished.emit(self.result)
+        except Exception as exc:  # noqa: BLE001
             if self.cancel_event.is_set():
                 self.cancelled.emit()
                 return
-            self.finished.emit(result)
-        except Exception as exc:  # noqa: BLE001
             if is_expected_error(exc):
                 # Refused connection, missing port, silent probe: one line, no traceback.
                 log.warning("operation failed: %s", describe_error(exc))
             else:
                 log.exception("worker error")
-            self.failed.emit(describe_error(exc))
+            self.error = describe_error(exc)
+            self.failed.emit(self.error)
+
+
+class _Operation(QThread):
+    """Run only the callable off-thread. Both Qt objects live on the GUI thread."""
+
+    def __init__(self, parent: QObject, worker: Worker):
+        super().__init__(parent)
+        self.worker = worker
+
+    def run(self):
+        self.worker.run()
 
 
 class OpRunner(QObject):
@@ -98,7 +119,7 @@ class OpRunner(QObject):
 
     @property
     def busy(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+        return self._thread is not None
 
     def start(
         self,
@@ -114,41 +135,31 @@ class OpRunner(QObject):
         self._on_err = on_err
         self._on_cancel = on_cancel
 
-        thread = QThread(self)
         worker = Worker(fn, cancel_event)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-
-        worker.finished.connect(self._slot_finished, Qt.ConnectionType.QueuedConnection)
-        worker.failed.connect(self._slot_failed, Qt.ConnectionType.QueuedConnection)
-        worker.cancelled.connect(self._slot_cancelled, Qt.ConnectionType.QueuedConnection)
-
+        thread = _Operation(self, worker)
+        thread.finished.connect(self._complete, Qt.ConnectionType.QueuedConnection)
         self._thread = thread
         self._worker = worker
         thread.start()
         self.busy_changed.emit(True)
         return True
 
-    def _slot_finished(self, result) -> None:
+    def _complete(self) -> None:
+        # shutdown() can retire a job before its queued notification arrives.
+        worker = self._worker
+        if worker is None or self.sender() is not self._thread:
+            return
+        if worker.cancel_event.is_set():
+            callback, args = self._on_cancel, ()
+        elif worker.error is not None:
+            callback, args = self._on_err, (worker.error,)
+        else:
+            callback, args = self._on_ok, (worker.result,)
+        # A busy_changed subscriber may start the next job synchronously.
+        self._on_ok = self._on_err = self._on_cancel = None
         self._teardown()
-        cb, self._on_ok, self._on_err = self._on_ok, None, None
-        self._on_cancel = None
-        if cb is not None:
-            cb(result)
-
-    def _slot_failed(self, message: str) -> None:
-        self._teardown()
-        cb, self._on_err, self._on_ok = self._on_err, None, None
-        self._on_cancel = None
-        if cb is not None:
-            cb(message)
-
-    def _slot_cancelled(self) -> None:
-        self._teardown()
-        cb, self._on_cancel = self._on_cancel, None
-        self._on_ok = self._on_err = None
-        if cb is not None:
-            cb()
+        if callback is not None:
+            callback(*args)
 
     def cancel(self) -> None:
         if self._worker is not None:
@@ -158,9 +169,6 @@ class OpRunner(QObject):
         thread, self._thread = self._thread, None
         worker, self._worker = self._worker, None
         if thread is not None:
-            if thread.isRunning():
-                thread.quit()
-                thread.wait(5000)
             thread.deleteLater()
         if worker is not None:
             worker.deleteLater()
@@ -231,8 +239,8 @@ class TaskManager(QObject):
             self.task_cancelled.emit(task_id)
             runner.deleteLater()
 
-        self.task_started.emit(task_id)
         runner.start(fn, ok, fail, cancel, cancelled)
+        self.task_started.emit(task_id)
         return True
 
     def running_ids(self) -> list[str]:

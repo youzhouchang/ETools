@@ -269,10 +269,11 @@ def test_traffic_more_panel_stays_above_the_log(qapp):
     from etools.ui.styles import build_stylesheet
     from etools.ui.widgets.traffic_view import TrafficView
 
-    previous = qapp.styleSheet()
-    qapp.setStyleSheet(build_stylesheet("light"))
+    # This is a geometry check. Scope the real theme to the panel under test
+    # so unrelated windows left by other modules are not restyled here.
+    view = TrafficView()
+    view.setStyleSheet(build_stylesheet("light"))
     try:
-        view = TrafficView()
         view.resize(800, 480)
         view.show()
         qapp.processEvents()
@@ -281,7 +282,8 @@ def test_traffic_more_panel_stays_above_the_log(qapp):
         button_bottom = view.save_btn.mapTo(view, view.save_btn.rect().bottomLeft()).y()
         assert view.view.geometry().top() - button_bottom >= 12
     finally:
-        qapp.setStyleSheet(previous)
+        view.shutdown()
+        view.close()
 
 
 def test_filter_highlight_selections(qapp):

@@ -142,6 +142,11 @@ class ActivityCenter(QObject):
         self._refresh.setSingleShot(True)
         self._refresh.setInterval(40)
         self._refresh.timeout.connect(self.flush_dashboard)
+        self.groups = {}
+        self.suites = {}
+        self._sessions = {}
+        self.last_close_seq = {}
+        self.serial_closed.connect(self._end_session)
         self.timeline = Timeline()
         self.expiry = QTimer(self)
         self.expiry.setInterval(100)
@@ -181,7 +186,25 @@ class ActivityCenter(QObject):
 
     def _serial(self, direction, peer, data):
         port = peer or self.window.serial_page._selected_port()
-        self.timeline.add("serial", direction, port, data)
+        self.serial_packet("serial", direction, port, data)
+
+    def _end_session(self, slot):
+        self._sessions[slot] = self._sessions.get(slot, 0) + 1
+        self.last_close_seq[slot] = self.timeline.seq
+
+    def session_id(self, slot):
+        return self._sessions.get(slot, 0)
+
+    def serial_packet(self, slot, direction, port, data):
+        self.timeline.add(
+            "serial",
+            direction,
+            port,
+            data,
+            slot=slot,
+            group=self.groups.get(slot, ""),
+            session=self.session_id(slot),
+        )
 
     def _can(self, direction, peer, data):
         self.timeline.add("can", direction, peer, data)
@@ -264,6 +287,10 @@ class ActivityCenter(QObject):
             for job in mcp.jobs.running():
                 detail = f"{job.percent}%" if job.percent >= 0 else tr("activity.running")
                 rows.append(Activity("mcp:" + job.id, job.label, detail, job.cancel_event.set))
+        dialog = getattr(w, "_activity_dialog", None)
+        if dialog and dialog.groups.active:
+            group = dialog.groups
+            rows.append(Activity("group", tr("bench.watch"), group.observation.group, group.finish))
         for key in w.task_manager.running_ids():
             rows.append(
                 Activity(
@@ -314,7 +341,11 @@ class ActivityCenter(QObject):
         for key, active, stop in (
             ("cyclic", serial._cyclic_timer.isActive(), serial._stop_cyclic),
             ("automation", serial._script_running, serial._on_script_stop),
-            ("lua", w.script_page.svc.running, w.script_page.svc.stop),
+            (
+                "lua",
+                w.script_page.svc.running and w.script_page.svc.plan is None,
+                w.script_page.svc.stop,
+            ),
             ("play", can._play_timer is not None, can._stop_play),
             ("record", can._trace_writer is not None, can._stop_record),
         ):

@@ -234,3 +234,162 @@ for key, zh, en in (
 ):
     ZH["bench." + key] = zh
     EN["bench." + key] = en
+
+for key, zh, en in (
+    (
+        "pick_point",
+        "点击采样点查看原始报文，按 ← → 切换相邻点",
+        "Click a sample to inspect it. Use ← → to step.",
+    ),
+    ("origin", "返回时间轴", "Timeline"),
+    ("back", "返回 #{seq}", "Back to #{seq}"),
+    ("limit_signals", "已显示 8 条波形，请先取消一项", "Eight signals shown. Deselect one first."),
+    (
+        "evicted",
+        "原始事件已移出当前时间轴，请从录制文件中查看",
+        "Event no longer retained. Check the recording.",
+    ),
+    (
+        "no_dbc",
+        "未匹配到 CAN 信号，请核对帧 ID、长度和 DBC 文件",
+        "No signals. Check the CAN ID, length and DBC file.",
+    ),
+    ("all_groups", "全部分组", "All groups"),
+    (
+        "inspect_hint",
+        "双击报文或按回车查看字段和波形",
+        "Double-click or press Enter to inspect a frame.",
+    ),
+    (
+        "pair_hint",
+        "双击 TX 或 RX 编号定位原始报文",
+        "Double-click a TX or RX number to locate the packet.",
+    ),
+    (
+        "timeline_empty",
+        "等待通信数据 · 可连接设备或打开录制文件",
+        "Waiting for traffic · Connect a device or open a capture",
+    ),
+    ("filtered_empty", "没有匹配的事件 · 请检查筛选条件", "No matching events · Check the filters"),
+    ("suites", "测试套件", "Test suites"),
+    ("suite_name", "输入套件名称", "Enter suite name"),
+    ("save_suite", "保存套件", "Save suite"),
+    ("delete", "删除", "Delete"),
+    (
+        "delete_suite",
+        "删除套件「{name}」？脚本文件将保留。",
+        "Delete suite “{name}”? Script files will be kept.",
+    ),
+    ("saved_suite", "已保存套件 · {name}", "Suite saved · {name}"),
+    ("repeat", "轮次", "Rounds"),
+    ("fast", "失败即停", "Stop on failure"),
+    ("add_case", "添加用例", "Add case"),
+    ("remove", "移除", "Remove"),
+    ("clear_cases", "清空列表", "Clear list"),
+    ("run_plan", "运行套件", "Run suite"),
+    ("expect", "预期输出包含（可选）", "Output contains (optional)"),
+    ("checks", "通过 / 断言", "Passed / checks"),
+    (
+        "suite_tip",
+        "双击编辑用例和预期输出。禁用 Flash 写入。双击结果定位该次执行期间的首条事件。",
+        "Double-click to edit cases or locate traffic. Flash writes disabled.",
+    ),
+    ("json", "导出 JSON", "Export JSON"),
+    (
+        "suite_empty",
+        "添加 Lua 脚本后运行，可按项目保存套件",
+        "Add saved Lua scripts to run or save a project suite.",
+    ),
+    (
+        "plan_stats",
+        "{state}    {n}/{total}    通过 {passed}    失败 {failed}",
+        "{state}    {n}/{total}    Passed {passed}    Failed {failed}",
+    ),
+    ("plan_running", "运行中", "Running"),
+    ("plan_done", "已结束", "Finished"),
+    ("plan_failed", "执行失败", "Execution error"),
+    ("plan_cancelled", "已停止", "Stopped"),
+    (
+        "no_traffic",
+        "当前时间轴未保留这次执行期间的事件",
+        "No events retained for this run in the current timeline.",
+    ),
+    ("groups", "设备协同", "Devices"),
+    ("slot", "串口会话", "Session"),
+    ("state", "状态", "State"),
+    ("report", "测试报告", "Test report"),
+    ("report_empty", "暂无运行结果", "No results yet"),
+    (
+        "group_empty",
+        "先在表格内填写组名，再选择设备组开始观测。",
+        "Assign groups below, then choose a group to observe.",
+    ),
+    (
+        "group_ready",
+        "已选 {group} · {n} 个串口 · 仅实时模式可发送",
+        "{group} · {n} ports · Send in live mode only",
+    ),
+    ("point_tip", "点击采样点定位报文 · ← → 切换采样点", "Click a point for a frame · ← → step"),
+    (
+        "paused_event",
+        "事件在暂停后到达，请先恢复显示。",
+        "Resume the timeline to show this newer event.",
+    ),
+    (
+        "apply_layout",
+        "解析设置已修改，请先应用并重绘。",
+        "Apply layout changes before selecting a point.",
+    ),
+    ("move_up", "上移", "Up"),
+    ("move_down", "下移", "Down"),
+    ("find", "在时间轴筛选", "Find in timeline"),
+    ("group", "设备组", "Group"),
+    ("ungrouped", "填写组名", "Group name"),
+    ("watch", "同步观测", "Observe"),
+    ("send_group", "发送到组", "Send to group"),
+    (
+        "group_help",
+        "为同组串口填写相同组名。观测以主机标记为起点，比较各端口首次匹配的接收时间。双击结果返回时间轴。",
+        "Compare first matching RX times after a host marker. Double-click a result for traffic.",
+    ),
+    (
+        "group_expect",
+        "RX 匹配 HEX（留空取首次接收，最多 256 B）",
+        "RX match HEX (blank for first RX, max 256 B)",
+    ),
+    (
+        "group_send_hint",
+        "原始 HEX · 1–4096 B，不追加校验或行尾",
+        "Raw HEX · 1–4096 B, no checksum or line ending added",
+    ),
+    ("view_group", "分组时间轴", "Group timeline"),
+    ("relative", "相对时间 ms", "Offset ms"),
+    (
+        "confirm_send",
+        "确认向以下串口分别发送一次原始数据？",
+        "Send these raw bytes once to each port?",
+    ),
+    (
+        "group_choose",
+        "请先设置分组，并返回实时模式",
+        "Assign a group and switch to live mode first.",
+    ),
+    (
+        "group_busy",
+        "设备未连接或忙，请检查所选分组",
+        "A device is offline or busy. Check the selected group.",
+    ),
+    (
+        "group_changed",
+        "分组或连接已变化，已取消发送",
+        "Group or connection changed. Send cancelled.",
+    ),
+    (
+        "group_stats",
+        "{group} · #{seq}    {state}    匹配 {n}/{total}    时间差 {skew} ms    未匹配 {missing}",
+        "{group} · #{seq}    {state}    Matched {n}/{total}    Skew {skew} ms    Missing {missing}",
+    ),
+    ("sent_ok", "已写入", "Written"),
+):
+    ZH["bench." + key] = zh
+    EN["bench." + key] = en

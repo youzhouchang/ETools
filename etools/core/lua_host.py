@@ -33,6 +33,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 from etools.core.checksum import (
@@ -97,11 +98,14 @@ class LuaHost:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._writes = set()
+        self._settled = threading.Condition()
+        self._write_error = ""
         self._running = False
         self._thread: threading.Thread | None = None
         self._stop_flag = threading.Event()
         self._bridges: dict[str, Any] = {}
+        self._active = self._bridges
         self._log_hook: Callable[[str], None] | None = None
         self._done_hook: Callable[[bool, str], None] | None = None
         self._flash_writes = True
@@ -115,6 +119,9 @@ class LuaHost:
     @property
     def running(self) -> bool:
         return self._running
+
+    def stop_requested(self) -> bool:
+        return self._stop_flag.is_set()
 
     def set_log_hook(self, hook: Callable[[str], None] | None) -> None:
         self._log_hook = hook
@@ -157,10 +164,12 @@ class LuaHost:
         """
         if not _LUPA:
             raise LuaError("lupa is not installed")
-        if self._running:
+        if self._running or not self.wait(0):
             raise LuaError("script already running")
         self._flash_writes = bool(flash_writes)
-        for bridge in list(self._bridges.values()):
+        self._write_error = ""
+        self._active = self._bridges.copy()
+        for bridge in self._active.values():
             hook = getattr(bridge, "script_started", None)
             if callable(hook):
                 hook()
@@ -173,6 +182,16 @@ class LuaHost:
 
     def stop(self) -> None:
         self._stop_flag.set()
+        with self._settled:
+            for request in tuple(self._writes):
+                request.cancel()  # An in-flight driver call must finish on its own.
+
+    def _write_finished(self, request):
+        with self._settled:
+            self._writes.remove(request)
+            if not request.cancelled() and (exc := request.exception()) is not None:
+                self._write_error = self._write_error or str(exc) or type(exc).__name__
+            self._settled.notify_all()
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until the current script finishes. Returns False on timeout."""
@@ -193,6 +212,16 @@ class LuaHost:
             message = str(exc)
             self._emit_log(f"error: {message}")
         finally:
+            self._active = self._bridges
+            # The worker owns the run until every accepted TX has reached the
+            # driver and the GUI has recorded it, or cancellation has settled.
+            with self._settled:
+                self._settled.wait_for(lambda: not self._writes)
+            if self._write_error:
+                ok, message = False, f"Serial write failed: {self._write_error}"
+                self._emit_log(message)
+            elif ok and self.stop_requested():
+                ok, message = False, "script stopped"
             self._running = False
             if self._done_hook:
                 self._done_hook(ok, message)
@@ -211,7 +240,7 @@ class LuaHost:
         self._install_util(lua, host)
         self._install_protobuf(lua, host)
         self._install_serial(lua, host)
-        for key in tuple(self._bridges):
+        for key in self._active:
             if key.startswith("serial") and key[6:].isdigit():
                 self._install_serial(lua, host, key)
         self._install_tests(lua, host)
@@ -342,13 +371,21 @@ class LuaHost:
 
     def _bridge_call(self, name: str, method: str, *args):
         self._check_stop()
-        bridge = self._bridges.get(name)
+        bridge = self._active.get(name)
         if bridge is None:
             raise LuaError(f"{name} bridge is not available")
         fn = getattr(bridge, method, None)
         if fn is None:
             raise LuaError(f"{name}.{method} is not available")
-        return fn(*args)
+        result = fn(*args)
+        if isinstance(result, Future):
+            with self._settled:
+                self._writes.add(result)
+                result.add_done_callback(self._write_finished)
+                if self.stop_requested():
+                    result.cancel()
+            return True
+        return result
 
     def _install_tests(self, lua, host):
         from lupa import lua_type
@@ -418,7 +455,7 @@ class LuaHost:
         host["term"] = term
 
     def _flag(self, name: str, method: str) -> bool:
-        bridge = self._bridges.get(name)
+        bridge = self._active.get(name)
         fn = getattr(bridge, method, None) if bridge is not None else None
         if fn is None:
             return False
@@ -446,7 +483,7 @@ class LuaHost:
         )
 
         def _opened():
-            return bool(self._bridges.get("can") and self._bridge_call("can", "opened"))
+            return bool(self._active.get("can") and self._bridge_call("can", "opened"))
 
         can["opened"] = _opened
         host["can"] = can
@@ -458,7 +495,7 @@ class LuaHost:
                 "flash", "read_mem", int(addr), int(size)
             )
             flash["connected"] = lambda: bool(
-                self._bridges.get("flash") and self._bridge_call("flash", "connected")
+                self._active.get("flash") and self._bridge_call("flash", "connected")
             )
 
             def _denied(*_args, **_kwargs):
@@ -483,7 +520,7 @@ class LuaHost:
         flash["reset"] = lambda halt=False: self._bridge_call("flash", "reset", bool(halt))
 
         def _connected() -> bool:
-            return bool(self._bridges.get("flash") and self._bridge_call("flash", "connected"))
+            return bool(self._active.get("flash") and self._bridge_call("flash", "connected"))
 
         flash["connected"] = _connected
         host["flash"] = flash

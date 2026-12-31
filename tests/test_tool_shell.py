@@ -465,3 +465,47 @@ def test_rtt_reader_ignores_a_stale_poll_thread(qapp):
     assert got == [] and stops == [] and reader.running
     reader._deliver(reader._generation, 0, b"fresh")
     assert got == [(0, b"fresh")]
+
+
+def test_startup_update_finishes_on_gui_thread_and_can_repeat(qapp, monkeypatch):
+    import threading
+    import time
+
+    from PySide6.QtCore import QObject
+
+    from etools.core import updater
+    from etools.ui.main_window import MainWindow
+
+    gui = threading.get_ident()
+    results = []
+    calls = []
+
+    class Host(QObject):
+        _update_thread = None
+        _check_updates = MainWindow._check_updates
+        _finish_update_check = MainWindow._finish_update_check
+
+        def _on_update_result(self, value):
+            results.append((threading.get_ident(), value, self._update_thread))
+
+    def lookup():
+        calls.append(threading.get_ident())
+        if len(calls) == 1:
+            raise OSError("offline")
+        return len(calls)
+
+    monkeypatch.setattr(updater, "check_for_update", lookup)
+    host = Host()
+    for n in range(1, 21):
+        host._check_updates(silent=True)
+        first = host._update_thread
+        assert first.wait(2000)
+        # The finished event is still queued. A second click must not replace it.
+        host._check_updates(silent=True)
+        assert host._update_thread is first
+        deadline = time.monotonic() + 2
+        while len(results) < n and time.monotonic() < deadline:
+            qapp.processEvents()
+        assert results[-1] == (gui, None if n == 1 else n, None)
+    assert len(calls) == len(results) == 20
+    assert gui not in calls

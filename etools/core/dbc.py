@@ -31,6 +31,13 @@ class DbcSignal:
     unit: str
     mux: str = ""
 
+    @property
+    def byte_range(self) -> tuple[int, int]:
+        """Half-open byte interval touched by this signal in its CAN frame."""
+        first, bit = divmod(self.start, 8)
+        offset = bit if self.little_endian else 7 - bit
+        return first, first + (offset + self.length + 7) // 8
+
 
 @dataclass
 class DbcMessage:
@@ -54,6 +61,10 @@ class DecodedSignal:
 @dataclass
 class DbcDatabase:
     messages: dict[tuple[int, bool], DbcMessage]
+
+    def byte_ranges(self, frame_id, *, is_extended=False):
+        message = self.messages.get((int(frame_id) & 0x1FFFFFFF, bool(is_extended)))
+        return {s.name: s.byte_range for s in message.signals} if message else {}
 
     def decode(
         self, frame_id: int, data: bytes, *, is_extended: bool = False

@@ -153,6 +153,97 @@ def flatten(message):
     return values
 
 
+def field_ranges(message, data):
+    """Locate encoded leaf values in a validated message, excluding tags and lengths.
+
+    Only used on explicit inspection. Re-serializing would lose original ordering,
+    duplicate tags, and the choice of packed vs unpacked repeated fields.
+    """
+    spans = {}
+    counts = {}
+
+    def varint(pos, end):
+        value = 0
+        for shift in range(0, 70, 7):
+            if pos >= end:
+                break
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value, pos
+        raise ValueError("Invalid varint")
+
+    def advance(pos, end, wire):
+        if wire == 0:
+            return varint(pos, end)[1]
+        if wire not in (1, 5):
+            raise ValueError("Unsupported wire type")
+        return pos + (8 if wire == 1 else 4)
+
+    def indexed(name):
+        index = counts.get(name, 0)
+        counts[name] = index + 1
+        return f"{name}[{index}]"
+
+    def walk(desc, pos, end, prefix, depth, *, map_entry=False):
+        if depth > 16:
+            raise ValueError("Excessive nesting")
+        while pos < end:
+            tag, pos = varint(pos, end)
+            wire = tag & 7
+            field = desc.fields_by_number.get(tag >> 3)
+            if wire == 2:
+                size, pos = varint(pos, end)
+                start = pos
+                pos += size
+            else:
+                start = pos
+                pos = advance(pos, end, wire)
+            if pos > end:
+                raise ValueError("Truncated field")
+            if field is None:
+                continue
+            if map_entry and field.number != 2:
+                continue
+            name = prefix if map_entry else prefix + field.name
+            if wire == 2 and field.message_type and field.message_type.GetOptions().map_entry:
+                # Map values are labelled by the decoded key, not by wire order.
+                cls = message_factory.GetMessageClass(field.message_type)
+                key = decode(cls, data[start:pos]).key
+                walk(field.message_type, start, pos, f"{name}[{key}]", depth + 1, map_entry=True)
+                continue
+            if field.type in (field.TYPE_DOUBLE, field.TYPE_FIXED64, field.TYPE_SFIXED64):
+                expected = 1
+            elif field.type in (field.TYPE_FLOAT, field.TYPE_FIXED32, field.TYPE_SFIXED32):
+                expected = 5
+            elif field.type in (field.TYPE_BYTES, field.TYPE_STRING, field.TYPE_MESSAGE):
+                expected = 2
+            else:
+                expected = 0
+            if field.is_repeated and wire == 2 and expected != 2:
+                while start < pos:
+                    stop = advance(start, pos, expected)
+                    if stop > pos:
+                        raise ValueError("Truncated packed field")
+                    spans[indexed(name)] = start, stop
+                    start = stop
+            elif wire == expected:
+                if field.is_repeated:
+                    name = indexed(name)
+                if field.message_type:
+                    walk(field.message_type, start, pos, name + ".", depth + 1)
+                else:
+                    spans[name] = start, pos
+
+    try:
+        walk(message.DESCRIPTOR, 0, len(data), "", 0)
+    except ValueError:
+        # A legacy group or an unsupported encoding must not break normal decoding.
+        return {}
+    return spans
+
+
 DETEX_LAYOUT = "A5 5A 01 u16le:len pb[len]:payload"
 DETEX_PACKAGE = "detex.light.v1."
 
@@ -187,11 +278,7 @@ def detex_event_frame(events, selected):
         if event.seq == selected.seq:
             found = True
             continue
-        if (event.source, event.peer, event.direction) != (
-            "serial",
-            selected.peer,
-            selected.direction,
-        ):
+        if event.stream != selected.stream:
             continue
         if not found:
             before.extend(event.data[-521:])

@@ -251,6 +251,14 @@ class ProgramController:
         _waited: int = 0,
     ) -> None:
         """Connect on a worker. ``on_done(ok, message)`` fires on the GUI thread."""
+        if getattr(self.host, "_close_approved", False):
+            if on_done:
+                on_done(False, tr("connection.closing"))
+            return
+        if not _waited and self.host.probe_panel.connecting:
+            if on_done:
+                on_done(False, tr("log.connect_busy"))
+            return
         bound = self.host.probe_panel.bound_uid
         if bound and probe.unique_id != bound:
             message = tr("usb.changed")
@@ -270,7 +278,9 @@ class ProgramController:
             self._set_status(tr("status.probe_connecting"), "warn")
             self._show_progress(0, tr("status.probe_connecting"))
         if self.host._runner.busy and _waited < self.CONNECT_WAIT_STEPS:
-            QTimer.singleShot(150, lambda: self._start_connect(probe, target, on_done, _waited + 1))
+            QTimer.singleShot(
+                150, self.host, lambda: self._start_connect(probe, target, on_done, _waited + 1)
+            )
             return
 
         def finish(ok: bool, message: str) -> None:

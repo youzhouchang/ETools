@@ -43,7 +43,15 @@ def parse_script(source: str) -> list[ScriptCmd]:
     """Parse automation script text into commands. Raises ScriptError."""
     cmds: list[ScriptCmd] = []
     for lineno, raw in enumerate(source.splitlines(), start=1):
-        line = raw.split("#", 1)[0].strip()
+        # Shell prompts and AT strings often contain a literal '#'.
+        quoted = False
+        for index, char in enumerate(raw):
+            if char == '"':
+                quoted = not quoted
+            elif char == "#" and not quoted:
+                raw = raw[:index]
+                break
+        line = raw.strip()
         if not line:
             continue
         parts = line.split(None, 1)
@@ -52,6 +60,8 @@ def parse_script(source: str) -> list[ScriptCmd]:
 
         if op == "send":
             text = _unquote(rest, lineno)
+            if not text:
+                raise ScriptError("empty send", lineno)
             cmds.append(ScriptCmd("send", text=text, line=lineno))
         elif op == "send_hex":
             tokens = rest.replace(",", " ").split()
@@ -67,7 +77,9 @@ def parse_script(source: str) -> list[ScriptCmd]:
             m = re.match(r'^"(.*)"\s*(\d+)?$', rest)
             if not m:
                 raise ScriptError('expect needs a quoted string and optional timeout ms', lineno)
-            timeout = int(m.group(2)) if m.group(2) else 2000
+            if not m.group(1):
+                raise ScriptError("empty expect", lineno)
+            timeout = _int_arg(m.group(2) or "2000", lineno, "expect")
             cmds.append(ScriptCmd("expect", text=m.group(1), value=timeout, line=lineno))
         elif op == "log":
             cmds.append(ScriptCmd("log", text=_unquote(rest, lineno), line=lineno))
@@ -90,4 +102,6 @@ def _int_arg(text: str, lineno: int, op: str) -> int:
         raise ScriptError(f"{op} needs an integer", lineno) from exc
     if value < 0:
         raise ScriptError(f"{op} must be >= 0", lineno)
+    if value > 2147483647:
+        raise ScriptError(f"{op} exceeds timer range", lineno)
     return value

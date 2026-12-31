@@ -569,6 +569,8 @@ class SerialPage(
         return str(self.encoding.currentData() or "utf-8")
 
     def _on_encoding_changed(self) -> None:
+        if hasattr(self, "script_edit"):
+            self._invalidate_script_check()
         name = self._encoding_name()
         self.traffic.set_encoding(name)
         self.persist_prefs()
@@ -719,8 +721,9 @@ class SerialPage(
         self.work_tabs.setTabText(2, tr("serial.script"))
         self.script_run.setText(tr("serial.script.run"))
         self.script_stop.setText(tr("serial.script.stop"))
-        if not self._script_running:
-            self.script_status.setText(tr("serial.script.idle"))
+        self.script_check.setText(tr("serial.script.check"))
+        self.script_help.setText(tr("serial.script.help"))
+        self._invalidate_script_check()
         self.script_edit.setPlaceholderText(tr("serial.script.placeholder"))
 
     def toolbar_actions(self) -> list[ToolActionSpec]:
@@ -1171,16 +1174,17 @@ class SerialPage(
 
     def connection_key(self):
         """Identity of this specific open handle, even when the OS reuses its name."""
-        if not self._opened:
+        if not self._opened or not self._link.is_open or self._link.port != self._selected_port():
             return None
-        return (self._selected_port(), self._link, self._link.epoch, self._session_identity)
+        return (self._link.port, self._link, self._link.epoch, self._session_identity)
 
     def _mark_closed(self, *, status: str | None = None) -> None:
         self._reconfig_timer.stop()
         self._cancel_transfer()
         self._stop_cyclic()
         if self._script_running:
-            self._on_script_stop()
+            self._finish_script("serial.script.disconnected")
+        self._script_rx.clear()
         self.writer.cancel()
         self._link.close()
         self._opened = False
@@ -1312,19 +1316,26 @@ class SerialPage(
     def _send_payload(
         self, text: str, *, record_history: bool = False, force_hex: bool = False
     ) -> bool:
+        return (
+            self.enqueue_text(text, record_history=record_history, force_hex=force_hex) is not None
+        )
+
+    def enqueue_text(self, text: str, *, record_history=False, force_hex=False):
         if not text or not self._opened or self._transferring:
-            return False
+            return None
         data = self._encode_payload(text, force_hex=force_hex)
         if data is None:
-            return False
-        if not self.lua_write(data):
-            return False
-        if record_history:
-            if text not in self._history:
-                self._history.append(text)
-                del self._history[:-_HISTORY_MAX]
-            self._history_idx = -1
-        return True
+            return None
+        request = self.enqueue_write(data)
+        if request is not None and record_history:
+            self._remember_sent(text)
+        return request
+
+    def _remember_sent(self, text: str) -> None:
+        if text not in self._history:
+            self._history.append(text)
+            del self._history[:-_HISTORY_MAX]
+        self._history_idx = -1
 
     def _on_send(self) -> None:
         text = self.send_edit.text()
@@ -1338,6 +1349,11 @@ class SerialPage(
             self._relay.received.emit(data)
 
     def _on_rx(self, data: bytes) -> None:
+        if self._script_running:
+            self._expect_rx.extend(data)
+            if len(self._expect_rx) > 65536:
+                del self._expect_rx[:-65536]
+        self.lua_rx_cursor += len(data)
         self._script_rx.extend(data)
         if len(self._script_rx) > 65536:
             del self._script_rx[:-65536]
@@ -1435,7 +1451,10 @@ class SerialPage(
             frame_hub.publish_frames(self.tool_id, frames)
         return len(frames)
 
-    def lua_take_rx(self, max_bytes: int = 4096) -> bytes:
+    def lua_take_rx(self, max_bytes: int = 4096, *, since=0) -> bytes:
+        first = self.lua_rx_cursor - len(self._script_rx)
+        if since > first:
+            del self._script_rx[: since - first]
         n = max(0, int(max_bytes))
         data = bytes(self._script_rx[:n])
         del self._script_rx[:n]

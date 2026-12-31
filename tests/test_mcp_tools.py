@@ -48,7 +48,7 @@ def win(_window):
     _window.mcp_page.allow_dangerous.setChecked(False)
     _window.mcp_page.allow_control.setChecked(False)
     _window.mcp_service.context.confirm_hook = None
-    _window.serial_page._link.close()
+    _window.serial_page._mark_closed()
     yield _window
 
 
@@ -366,6 +366,34 @@ def test_mcp_page_starts_the_server_and_agents_can_call_tools_over_http(win):
 # ---- probe connect behaviour that agents and users share ----------------------
 
 
+def test_probe_connect_requires_one_match_and_shows_exact_probe(win, monkeypatch):
+    from etools.core.models import ProbeInfo, ProbeType
+
+    win.mcp_page.allow_control.setChecked(True)
+    probes = [ProbeInfo(ProbeType.STLINK, uid) for uid in ("ABC1234", "ABC123")]
+    chosen = []
+
+    def connect(probe, target, on_done):
+        chosen.append(probe.unique_id)
+        on_done(False, "simulated")
+
+    monkeypatch.setattr(win.service, "scan_probes", lambda: probes)
+    monkeypatch.setattr(win.program, "_start_connect", connect)
+    panel = win.probe_panel
+    for args in ({}, {"probe_id": "abc"}, {"probe_id": "ABC123", "frequency_khz": -1}):
+        result = call(win, "probe_connect", args)
+        assert result["isError"]
+        assert ("frequency_khz" if "frequency_khz" in args else "ambiguous") in data(result)
+    assert not chosen
+    assert "simulated" in data(call(win, "probe_connect", {"probe_id": "abc123"}))
+    assert panel.probe_combo.currentData().unique_id == "ABC123"
+    monkeypatch.setattr(panel, "bound_uid", "ABC1234")
+    assert "conflicts" in data(call(win, "probe_connect", {"probe_id": "ABC123"}))
+    assert "simulated" in data(call(win, "probe_connect"))
+    assert chosen == ["ABC123", "ABC1234"]
+    panel.set_probes([])
+
+
 def test_hotplug_scan_is_skipped_while_a_probe_session_is_open(win, monkeypatch):
     from etools.core.models import ConnectionState
 
@@ -384,6 +412,7 @@ def test_hotplug_scan_is_skipped_while_a_probe_session_is_open(win, monkeypatch)
 def test_connect_click_waits_for_a_running_scan_instead_of_hanging(win, monkeypatch):
     from etools.core.models import OperationResult, ProbeInfo, ProbeType, TargetInfo
 
+    win.mcp_page.allow_control.setChecked(True)
     release = threading.Event()
     assert win._runner.start(lambda: release.wait(5), lambda _r: None)
     monkeypatch.setattr(
@@ -391,6 +420,8 @@ def test_connect_click_waits_for_a_running_scan_instead_of_hanging(win, monkeypa
     )
     outcome: list[tuple[bool, str]] = []
     probe = ProbeInfo(ProbeType.STLINK, "ID1")
+    panel = win.probe_panel
+    panel.set_probes([probe])
     win.program._start_connect(
         probe,
         TargetInfo(target_override="cortex_m"),
@@ -401,6 +432,11 @@ def test_connect_click_waits_for_a_running_scan_instead_of_hanging(win, monkeypa
         app.processEvents()
         time.sleep(0.01)
     assert outcome == []
+    panel.set_probes([ProbeInfo(ProbeType.STLINK, "ID2")])
+    assert panel.connecting and panel.probe_combo.currentData().unique_id == "ID1"
+    assert not panel.connect_btn.isEnabled() and not panel.target_combo.isEnabled()
+    assert not panel.freq_spin.isEnabled() and not panel.mode_combo.isEnabled()
+    assert "already in progress" in data(call(win, "probe_connect"))
     release.set()
     deadline = time.monotonic() + 5
     while not outcome and time.monotonic() < deadline:
@@ -408,6 +444,8 @@ def test_connect_click_waits_for_a_running_scan_instead_of_hanging(win, monkeypa
         time.sleep(0.01)
     assert outcome == [(False, "no chip")]
     assert not win._runner.busy
+    assert not panel.connecting and panel.target_combo.isEnabled() and panel.freq_spin.isEnabled()
+    panel.set_probes([])
 
 
 # ---- debugging tools (fake probe, no hardware) ----------------------------------
@@ -1483,3 +1521,141 @@ def test_plan_cancellation_releases_links(win):
     data(call(win, "job_cancel", key))
     assert wait_for_plan(win, job["job_id"])["state"] == "cancelled"
     assert not win.mcp_service.sessions.busy
+
+
+def test_named_plan_and_bench_diagnostics(win, monkeypatch):
+    pytest.importorskip("lupa")
+    from etools.core import script_store
+    from etools.ui.widgets.protocol_lab import DEFAULT
+
+    center = win.activity
+    monkeypatch.setattr(center, "groups", {"serial": "A"})
+    monkeypatch.setattr(center, "layout_options", (DEFAULT, "none", 0, False))
+    monkeypatch.setattr(
+        center, "suites", {"QA": {"cases": [{"name": "bench_probe", "expect": "OK"}], "repeat": 2}}
+    )
+    script_store.save_script("bench_probe", 'print("OK")')
+    discovery = data(call(win, "bench_list"))
+    assert discovery["suites"][0]["name"] == "QA" and discovery["groups"] == {"serial": "A"}
+    plan = {"suite": "QA"}
+    assert data(call(win, "bench_list", plan))["cases"][0]["name"] == "bench_probe"
+    assert call(win, "test_plan", plan)["isError"]
+    win.mcp_page.allow_control.setChecked(True)
+    assert call(win, "test_plan", {**plan, "cases": []})["isError"]
+    assert call(win, "test_plan", {**plan, "repeat": 1001})["isError"]
+    job = data(call(win, "test_plan", plan))
+    assert wait_for_plan(win, job["job_id"])["result"]["passed"] == 2
+    report = data(call(win, "test_report", {"job_id": job["job_id"], "limit": 1}))
+    assert report["ok"] and report["next_offset"] == 1 and len(report["rows"]) == 1
+    assert call(win, "test_report", {"job_id": "outdated"})["isError"]
+    timeline = center.timeline
+    timeline.add("mark", "-", "A", b"", group="A")
+    seq = timeline.seq
+    center.serial_packet("serial", "RX", "A", b"\xaa\x55\x34")
+    center.serial_packet("serial", "RX", "A", b"\x12\x33\x00")
+    events = data(call(win, "timeline_read", {"after_seq": seq, "group": "A", "slot": "serial"}))
+    assert len(events["events"]) == 2 and events["events"][0]["slot"] == "serial"
+    frame = data(call(win, "frame_inspect", {"seq": seq + 1}))
+    assert frame["ok"] and frame["fields"]["rpm"] == "4660" and frame["end_seq"] == seq + 2
+    args = {"template": "bench", "steps": ["rx", "suite"], "group": "A", "match_hex": "34 12"}
+    analysis = data(call(win, "debug_workflow", args))
+    assert analysis["ok"] and analysis["checks"][0]["detail"]["matches"]["serial"]["seq"] == seq + 2
+    # The driver can close before its queued error notification reaches the UI.
+    monkeypatch.setattr(win.serial_page, "_opened", True)
+    assert not win.serial_page._link.is_open
+    assert not data(call(win, "debug_workflow", {**args, "steps": ["links"]}))["ok"]
+    sessions = win.mcp_service.sessions
+    agent = sessions.issue("readframes", "analysis", "", "", win.mcp_service)
+    try:
+        assert data(call(win, "frame_inspect", {"seq": seq + 1}, protocol=agent.protocol)) == frame
+        assert agent.protocol.registry.get("test_plan") is None
+    finally:
+        sessions.revoke(agent.name)
+    assert call(win, "debug_workflow", {**args, "steps": ["send"]})["isError"]
+    assert timeline.seq == seq + 2
+
+
+def test_lua_plan_revocation_prevents_later_case(win):
+    pytest.importorskip("lupa")
+    win.mcp_page.allow_control.setChecked(True)
+    cases = [{"source": "while true do end"}, {"source": "print(2)"}]
+    job = data(call(win, "test_plan", {"cases": cases}))
+    win.mcp_page.allow_control.setChecked(False)
+    final = wait_for_plan(win, job["job_id"])
+    assert final["state"] == "cancelled"
+    assert not win.script_page.svc.running and not win.mcp_service.sessions.busy
+
+
+def test_plan_timeout_and_early_output(win):
+    pytest.importorskip("lupa")
+    win.mcp_page.allow_control.setChecked(True)
+    cases = [
+        {"source": "print('ready'); print(string.rep('a', 70000))", "expect": "ready"},
+        {"source": "while true do end"},
+        {"source": "print('skipped')"},
+    ]
+    job = data(call(win, "test_plan", {"cases": cases, "timeout_s": 1}))
+    final = wait_for_plan(win, job["job_id"])
+    assert final["result"]["skipped"] == 1
+    report = data(call(win, "test_report", {"job_id": job["job_id"]}))
+    first, second = report["rows"]
+    assert first["ok"] and first["output_truncated"]
+    assert second["timed_out"] and not second["ok"]
+    assert not win.script_page.svc.running and not win.mcp_service.sessions.busy
+
+
+def test_inspect_detex_on_workspace_restore(win, mcp_schema):
+    from etools.core.proto_codec import DETEX_LAYOUT, wrap_detex
+
+    win._restore_trigger({**mcp_schema, "layout": DETEX_LAYOUT, "algo": "crc32", "skip": 2})
+    t = win.activity.timeline
+    try:
+        t.add("serial", "TX", "A", wrap_detex(b"\x08\x05"))
+        tx = t.seq
+        response = wrap_detex(b"\x0a\x02\x08\x05")
+        t.add("serial", "RX", "A", response[:2])
+        t.add("serial", "RX", "A", response[2:])
+        assert data(call(win, "frame_inspect", {"seq": tx}))["fields"]["payload.seq"] == "5"
+        rx = data(call(win, "frame_inspect", {"seq": tx + 1}))
+        assert rx["fields"]["payload.response.seq"] == "5"
+        assert rx["byte_ranges"]["payload.response.seq"] == [8, 9]
+        assert rx["end_seq"] == tx + 2
+    finally:
+        win._restore_trigger({})
+
+
+def test_bench_rejects_old_session_even_on_same_port(win, monkeypatch):
+    center = win.activity
+    monkeypatch.setattr(center, "groups", {"serial": "G"})
+    port = "A"
+    monkeypatch.setattr(win.serial_page, "connection_key", lambda: (port, object(), 2, ""))
+    args = {"template": "bench", "steps": ["links", "rx"], "group": "G", "match_hex": "4F4B"}
+    center.timeline.add("mark", "-", "G", b"", group="G")
+    center.serial_packet("serial", "RX", port, b"OK")
+    assert data(call(win, "debug_workflow", args))["ok"]
+    center.serial_closed.emit("serial")
+    for port in ("B", "A"):
+        result = data(call(win, "debug_workflow", args))
+        assert result["slots"]["serial"]["port"] == port
+        assert not result["ok"]
+        assert "serial" in result["checks"][1]["detail"]["errors"]
+    center.timeline.add("mark", "-", "G", b"", group="G")
+    center.serial_packet("serial", "RX", "other", b"OK")
+    assert not data(call(win, "debug_workflow", args))["ok"]
+    center.serial_packet("serial", "RX", "A", b"O")
+    center.serial_packet("serial", "RX", "A", b"K")
+    assert data(call(win, "debug_workflow", args))["ok"]
+
+
+def test_frame_inspect_after_long_dynamic_stream(win, monkeypatch):
+    center = win.activity
+    monkeypatch.setattr(center, "layout_options", ("u8:n bytes[n]:payload", "none", 0, False))
+    center.serial_closed.emit("serial")
+    center.serial_packet("serial", "RX", "P", b"\x01x" * 2050)
+    center.serial_packet("serial", "RX", "P", b"\x02y")
+    seq = center.timeline.seq
+    center.serial_packet("serial", "RX", "P", b"z")
+    for _ in range(2):
+        result = data(call(win, "frame_inspect", {"seq": seq}))
+        assert result["ok"] and result["end_seq"] == seq + 1 and result["end_offset"] == 1
+        assert result["frame_hex"] == "02 79 7a"

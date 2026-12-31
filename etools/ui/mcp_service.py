@@ -70,6 +70,9 @@ class McpService(QObject):
             jobs=self.jobs,
             errors=self.errors,
         )
+        from etools.ui.plan_runner import PlanRunner
+
+        self.plans = self._ctx.plans = PlanRunner(self._ctx)
         self.registry = build_registry(self._ctx)
         self._protocol = McpProtocol(
             self.registry,

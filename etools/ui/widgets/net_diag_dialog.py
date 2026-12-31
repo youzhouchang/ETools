@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -20,23 +20,7 @@ from PySide6.QtWidgets import (
 from etools.core.net_diag import check_tcp_port, check_udp_port
 from etools.i18n import tr
 from etools.ui.persist import bind_state
-
-
-class _Worker(QObject):
-    done = Signal(bool, float, str)
-
-    def __init__(self, kind: str, host: str, port: int) -> None:
-        super().__init__()
-        self._kind = kind
-        self._host = host
-        self._port = port
-
-    def run(self) -> None:
-        if self._kind == "udp":
-            ok, ms, msg = check_udp_port(self._host, self._port)
-        else:
-            ok, ms, msg = check_tcp_port(self._host, self._port)
-        self.done.emit(ok, ms, msg)
+from etools.ui.runtime import OpRunner
 
 
 class NetDiagDialog(QDialog):
@@ -44,7 +28,7 @@ class NetDiagDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("diag.title"))
         self.setMinimumWidth(420)
-        self._thread: QThread | None = None
+        self._runner = OpRunner(self)
 
         root = QVBoxLayout(self)
         form = QFormLayout()
@@ -66,6 +50,7 @@ class NetDiagDialog(QDialog):
         self.result = QLabel(tr("diag.idle"))
         self.result.setObjectName("mutedLabel")
         self.result.setWordWrap(True)
+        self.result.setTextFormat(Qt.TextFormat.PlainText)
         row.addWidget(self.check_btn)
         row.addWidget(self.result, 1)
         root.addLayout(row)
@@ -78,29 +63,40 @@ class NetDiagDialog(QDialog):
 
     def _check(self) -> None:
         host = self.host.text().strip()
-        if not host:
+        if not host or self._runner.busy:
             return
         self.check_btn.setEnabled(False)
-        self.result.setText(tr("diag.running"))
-        thread = QThread(self)
-        worker = _Worker(str(self.kind.currentData()), host, int(self.port.value()))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.done.connect(self._on_done)
-        worker.done.connect(thread.quit)
-        worker.done.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        self._thread = thread
-        thread.start()
+        self._show_result("mutedLabel", tr("diag.running"))
+        for control in (self.kind, self.host, self.port):
+            control.setEnabled(False)
+        check = check_udp_port if self.kind.currentData() == "udp" else check_tcp_port
+        port = self.port.value()
+        self._runner.start(
+            lambda: check(host, port),
+            lambda result: self._on_done(*result),
+            lambda error: self._on_done(False, 0, error),
+            on_cancel=self.reject,
+        )
+
+    def done(self, result):
+        if self._runner.busy:
+            self._runner.cancel()
+            return
+        super().done(result)
 
     def _on_done(self, ok: bool, ms: float, msg: str) -> None:
-        self.check_btn.setEnabled(True)
-        if ok:
-            self.result.setText(tr("diag.ok", ms=f"{ms:.0f}", msg=msg))
-            self.result.setObjectName("statusOk")
+        for control in (self.check_btn, self.kind, self.host, self.port):
+            control.setEnabled(True)
+        if msg == "no-reply":
+            self._show_result("statusWarn", tr("diag.unknown", ms=f"{ms:.0f}"))
+        elif ok:
+            self._show_result("statusOk", tr("diag.ok", ms=f"{ms:.0f}", msg=msg))
         else:
-            self.result.setText(tr("diag.fail", msg=msg))
-            self.result.setObjectName("statusErr")
+            self._show_result("statusErr", tr("diag.fail", msg=msg))
+
+    def _show_result(self, style: str, message: str) -> None:
+        self.result.setText(message)
+        self.result.setObjectName(style)
         st = self.result.style()
         st.unpolish(self.result)
         st.polish(self.result)

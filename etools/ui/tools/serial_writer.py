@@ -5,7 +5,7 @@ from __future__ import annotations
 import queue
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
@@ -52,11 +52,14 @@ class SerialWriter(QObject):
 
     def _pump(self, jobs) -> None:
         while (req := jobs.get()) is not None:
-            if req.result.done():
+            if req.result.done() and not req.result.cancelled():
                 continue
             error = ""
             try:
-                self.link.write(req.data, epoch=req.epoch)
+                # Claim the request before touching the driver. A cancelled
+                # queued write must still release its GUI-side byte budget.
+                if req.result.set_running_or_notify_cancel():
+                    self.link.write(req.data, epoch=req.epoch)
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
             try:
@@ -79,13 +82,24 @@ class SerialWriter(QObject):
             return
         del self.pending[req]
         self.size -= len(req.data)
-        req.result.set_result(self.record(req.data, req.echo))
+        if req.result.cancelled():
+            return
+        try:
+            seq = self.record(req.data, req.echo)
+        except Exception as exc:
+            req.result.set_exception(exc)
+            raise
+        req.result.set_result(seq)
 
     def cancel(self, reason: str = "serial session closed") -> None:
         jobs, self._queue = self._queue, None
         if jobs is not None:
             jobs.put(None)
-        for req in self.pending:
-            req.result.set_exception(RuntimeError(reason))
-        self.pending.clear()
+        pending, self.pending = self.pending, {}
         self.size = 0
+        for req in pending:
+            try:
+                req.result.set_exception(RuntimeError(reason))
+            except InvalidStateError:
+                # The caller cancelled this Future before the queue drained.
+                pass

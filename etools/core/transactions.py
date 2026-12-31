@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 
 from etools.core.proto_codec import DETEX_PACKAGE, decode, flatten, message_class, unwrap_detex
 
@@ -54,6 +54,8 @@ class Transactions:
         self.pending = {}
         self.early = {}
         self.streams = {}
+        self.sessions = {}
+        self._baselines = {}
         self.stats = {}
         self.rows = deque(maxlen=2000)
         self.version = 0
@@ -69,6 +71,7 @@ class Transactions:
         self.types = classes
 
     def disconnect(self, port):
+        self.sessions.pop(port, None)
         for key in list(self.streams):
             if key[0] == port:
                 del self.streams[key]
@@ -79,6 +82,26 @@ class Transactions:
             if key[0] == port:
                 self.stats[port].unmatched += 1
                 del self.early[key]
+        if port in self.stats:
+            self._baselines[port] = replace(self.stats[port], times=deque())
+
+    def session_totals(self, port):
+        """Keep the UI's cumulative counters while isolating live bench verdicts."""
+        current = self.stats[port]
+        previous = self._baselines.get(port)
+        if previous is None:
+            return current
+        delta = Totals(
+            **{
+                f.name: getattr(current, f.name) - getattr(previous, f.name)
+                for f in fields(Totals)
+                if f.name != "times"
+            }
+        )
+        samples = delta.matched - delta.reordered
+        if samples:
+            delta.times.extend(list(current.times)[-samples:])
+        return delta
 
     def expire(self, key):
         row = self.pending.pop(key)
@@ -148,9 +171,13 @@ class Transactions:
         if not self.types or event.source != "serial" or event.direction not in self.types:
             return []
         self.advance(event.elapsed_us)
+        session = event.slot, event.session
+        if event.peer in self.sessions and self.sessions[event.peer] != session:
+            self.disconnect(event.peer)
         key = event.peer, event.direction
         if key not in self.streams and len(self.streams) >= 64:
             return []
+        self.sessions[event.peer] = session
         buf = self.streams.setdefault(key, bytearray())
         buf.extend(event.data)
         frames = []

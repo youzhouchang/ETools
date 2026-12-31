@@ -8,7 +8,7 @@ import struct
 from dataclasses import dataclass
 
 from etools.core.checksum import ALGORITHMS, checksum_width, compute_checksum
-from etools.core.proto_codec import DETEX_LAYOUT, decode, flatten, protobuf
+from etools.core.proto_codec import DETEX_LAYOUT, decode, field_ranges, flatten, protobuf
 from etools.core.studio_frames import HexStructTemplate
 
 __all__ = ["WireDecoder", "protobuf"]
@@ -83,6 +83,7 @@ def parse(template):
 class WireDecoder:
     def __init__(self, template, algorithm="none", skip=0, reverse=False, *, proto=None):
         self.header, self.fields = parse(template)
+        self.signature = (template, algorithm, skip, reverse, proto)
         self.proto = proto
         self.detex = " ".join(template.split()) == DETEX_LAYOUT
         self.dynamic = any(f.count for f in self.fields)
@@ -171,7 +172,7 @@ class WireDecoder:
             raise ValueError("Unexpected trailing bytes")
         return self._tail(body)
 
-    def _one(self, data):
+    def _one(self, data, *, inspect=False):
         end, rows = self._read(data)
         size = end + self.width
         if len(data) < size:
@@ -186,9 +187,16 @@ class WireDecoder:
         for offset, key, chunk, value, kind in rows:
             display.append((offset, key, chunk, value))
             if kind == "pb" and self.proto:
-                for sub, val in flatten(decode(self.proto, chunk)).items():
+                msg = decode(self.proto, chunk)
+                fields = flatten(msg)
+                ranges = field_ranges(msg, chunk) if inspect else {}
+                for sub, val in fields.items():
                     field = key + "." + sub
-                    display.append((offset, field, b"", val))
+                    if sub in ranges:
+                        start, stop = ranges[sub]
+                        display.append((offset + start, field, chunk[start:stop], val))
+                    else:
+                        display.append((None, field, b"", val))
                     if isinstance(val, (int, float)):
                         values[field] = val
             elif isinstance(value, (int, float)):
@@ -197,12 +205,18 @@ class WireDecoder:
         return size, values
 
     def inspect(self, data):
-        size, values = self._one(data)
+        size, values = self._one(data, inspect=True)
         if size != len(data):
             raise ValueError(f"Expected {size} bytes, received {len(data)}")
         return values
 
     def feed(self, data):
+        for values, _, _ in self.frames(data):
+            yield values
+
+    def frames(self, data):
+        """Yield fields, end offset in this chunk and wire size, including split frames."""
+        carry = len(self.buffer)
         self.buffer.extend(data)
         pos = 0
         while pos < len(self.buffer):
@@ -221,5 +235,110 @@ class WireDecoder:
                 pos += 1 if self.header or self.dynamic else self.size
             else:
                 pos += size
-                yield values
+                yield values, pos - carry, size
         del self.buffer[:pos]
+
+
+def frame_bytes(events, ref):
+    """Recover a sample's exact frame from the retained timeline without copying the ring."""
+    seq, end, size = ref
+    parts = []
+    target = None
+    for event in reversed(events):
+        if target is None:
+            if event.seq != seq:
+                continue
+            target = event
+        elif event.stream != target.stream:
+            continue
+        else:
+            end = len(event.data)
+        chunk = event.data[max(0, end - size) : end]
+        parts.append(chunk)
+        size -= len(chunk)
+        if not size:
+            return target, b"".join(reversed(parts))
+    return None, b""
+
+
+def scan_frames(events, selected, decoder, index=None):
+    """Yield between small batches for GUI callers, then yield (data, ref)."""
+    if decoder.header or not decoder.dynamic:
+        yield _bounded_frame(events, selected, decoder)
+        return
+    # An arbitrary suffix of a headerless length-prefixed stream is ambiguous.
+    # Restart at a known boundary in this stream, or its first retained byte.
+    stream = [e for e in events if e.stream == selected.stream]
+    start = offset = 0
+    if index is not None:
+        for i in range(len(stream) - 1, -1, -1):
+            event = stream[i]
+            if event.seq < selected.seq:
+                offset = index.offset(event.seq, decoder.signature)
+                if offset:
+                    start = i
+                    break
+    after = 0
+    for event in stream[start:]:
+        if event.seq > selected.seq:
+            after += len(event.data)
+        for pos in range(offset, len(event.data), 256):
+            last = 0
+            for _, end, size in decoder.frames(event.data[pos : pos + 256]):
+                last = pos + end
+                if event.seq < selected.seq:
+                    continue
+                if event.seq > selected.seq and after - len(event.data) + last >= size:
+                    yield selected.data, None
+                    return
+                ref = (event.seq, last, size)
+                yield frame_bytes(stream, ref)[1], ref
+                return
+            if index is not None and last:
+                index.remember(event.seq, decoder.signature, last)
+            if (
+                event.seq > selected.seq
+                and after - len(event.data) + pos >= MAX_BODY + decoder.width
+            ):
+                yield selected.data, None
+                return
+            yield None
+        offset = 0
+    yield selected.data, None
+
+
+def frame_for_event(events, selected, decoder, index=None):
+    return next(r for r in scan_frames(events, selected, decoder, index) if r is not None)
+
+
+def _bounded_frame(events, selected, decoder):
+    """Locate the first valid frame overlapping a selected serial chunk."""
+    width = MAX_BODY + decoder.width
+    before, after = bytearray(), bytearray()
+    preceding = 0
+    following = []
+    for e in events:
+        if e.stream != selected.stream:
+            continue
+        if e.seq < selected.seq:
+            preceding += len(e.data)
+            before.extend(e.data[-width:])
+            del before[:-width]
+        elif e.seq > selected.seq:
+            following.append(e)
+            after.extend(e.data[: width - len(after)])
+            if len(after) >= width:
+                break
+    if not decoder.header:
+        del before[: len(before) - (preceding % decoder.size)]
+    # Limit synchronous inspection on the GUI thread, even for a very large packet.
+    sample = selected.data[:65536]
+    data = bytes(before) + sample + (bytes(after) if len(sample) == len(selected.data) else b"")
+    for _, end, size in decoder.frames(data):
+        if end > len(before) and end - size < len(before) + len(sample):
+            offset = end - len(before)
+            for chunk in (selected, *following):
+                if offset <= len(chunk.data):
+                    return data[end - size : end], (chunk.seq, offset, size)
+                offset -= len(chunk.data)
+    return selected.data, None

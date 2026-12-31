@@ -115,8 +115,10 @@ echo "Python: $PY"
 
 echo
 echo "[1/6] Installing packaging deps..."
-"$PY" -m pip install -U pip
-"$PY" -m pip install -e ".[packaging]"
+if [[ "${ETOOLS_SKIP_INSTALL:-0}" != 1 ]]; then
+  "$PY" -m pip install -U pip
+  "$PY" -m pip install -e ".[packaging]"
+fi
 
 if ! ldconfig -p 2>/dev/null | grep -q libusb-1.0; then
   echo "NOTE: libusb-1.0 may be missing. Install with:"
@@ -145,7 +147,10 @@ if [[ ! -x "$APP_BIN" ]]; then
   echo "FAIL: ${APP_BIN} not found" >&2
   exit 1
 fi
+PATH=/nonexistent "$APP_BIN" --self-test-https || { echo "Bundled HTTPS self-test failed" >&2; exit 1; }
+PATH=/nonexistent "$APP_BIN" --self-test-packs || { echo "Device Pack self-test failed" >&2; exit 1; }
 PATH=/nonexistent "$APP_BIN" --self-test-protobuf || { echo "Bundled Protobuf self-test failed" >&2; exit 1; }
+PATH=/nonexistent "$APP_BIN" --self-test-bench || { echo "Workbench self-test failed" >&2; exit 1; }
 echo "      OK: ${APP_BIN}"
 
 RELEASE_DIR="${ROOT}/dist/release"

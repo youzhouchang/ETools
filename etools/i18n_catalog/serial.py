@@ -145,6 +145,14 @@ ZH = {
             "send_hex 01 03 00 00 00 01\n"
             'log "done"'
     ),
+    "serial.script.check": "检查脚本",
+    "serial.script.need_open": "请先打开串口，再运行脚本",
+    "serial.script.valid": "检查通过 · {n} 条指令",
+    "serial.script.step": "步骤 {i}/{n}   ·   第 {line} 行   ·   {op}",
+    "serial.script.help": (
+        "send 发送文本，send_hex 发送十六进制。使用运行时的编码、校验与行尾设置。"
+        "每个 expect 只匹配一次，超时单位为毫秒。"
+    ),
     "serial.script.run": "运行",
     "serial.script.stop": "停止",
     "serial.script.idle": "就绪",
@@ -306,6 +314,14 @@ EN = {
             'expect "OK" 2000\n'
             "send_hex 01 03 00 00 00 01\n"
             'log "done"'
+    ),
+    "serial.script.check": "Check script",
+    "serial.script.need_open": "Open the serial port before running the script.",
+    "serial.script.valid": "Valid · {n} commands",
+    "serial.script.step": "Step {i}/{n}   ·   Line {line}   ·   {op}",
+    "serial.script.help": (
+        "send uses text and send_hex uses hex. Encoding, checksum and line ending are fixed at "
+        "start. Each expect consumes its match. Timeouts are in milliseconds."
     ),
     "serial.script.run": "Run",
     "serial.script.stop": "Stop",

@@ -28,6 +28,9 @@ class SerialFleet(QDialog):
         timeline = QPushButton(tr("activity.timeline"))
         timeline.clicked.connect(lambda: window._show_activity())
         self.timeline_btn = timeline
+        self.group_btn = QPushButton(tr("bench.groups"))
+        self.group_btn.clicked.connect(lambda: window._show_activity(7))
+        row.addWidget(self.group_btn)
         row.addWidget(timeline)
         root.addLayout(row)
         self.tabs = QTabWidget()
@@ -43,6 +46,7 @@ class SerialFleet(QDialog):
         self.setWindowTitle(tr("bench.fleet"))
         self.add_btn.setText(tr("bench.add"))
         self.hint.setText(tr("bench.keep"))
+        self.group_btn.setText(tr("bench.groups"))
         self.timeline_btn.setText(tr("activity.timeline"))
         for page in self.sessions():
             page.retranslate()
@@ -79,8 +83,8 @@ class SerialFleet(QDialog):
         center.pages[key] = page
         page.connection_closed.connect(center.serial_closed)
         page.traffic.packet.connect(
-            lambda direction, peer, data: center.timeline.add(
-                "serial", direction, peer or page._selected_port(), data
+            lambda direction, peer, data: center.serial_packet(
+                key, direction, peer or page._selected_port(), data
             )
         )
         page.link.state_changed.connect(lambda: self.update_page(page))
@@ -124,6 +128,7 @@ class SerialFleet(QDialog):
             return
         self.tabs.removeTab(index)
         self.window.activity.pages.pop(page.tool_id, None)
+        self.window.activity.groups.pop(page.tool_id, None)
         self.window.script_page.svc.host.clear_bridge(page.tool_id)
         page.shutdown()
         page.deleteLater()

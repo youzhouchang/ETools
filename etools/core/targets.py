@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 from etools.config import get_config, save_config
+from etools.core import device_packs
 
 # Curated shortlist shown first (multi-vendor). UI still lists every built-in target.
 CURATED_TARGETS: list[tuple[str, str]] = [
@@ -257,7 +258,7 @@ def list_target_choices() -> list[tuple[str, str]]:
         add(t["name"], f"{t['vendor']} · {t['label']}")
     for name, label in CURATED_TARGETS:
         add(name, label)
-    for name in builtin_target_names():
+    for name in (*builtin_target_names(), *pack_targets):
         add(name, f"{vendor_of(name)} · {name}")
     return out
 
@@ -280,57 +281,90 @@ def group_targets_by_vendor() -> dict[str, list[tuple[str, str]]]:
     return groups
 
 
-def _pyocd_cmd() -> list[str]:
-    """Prefer `python -m pyocd` so frozen/venv installs still work."""
-    import shutil
-    import sys
+# Replaced on the GUI thread only, after the worker has parsed local DFPs.
+pack_targets: tuple[str, ...] = ()
 
-    exe = shutil.which("pyocd")
-    if exe:
-        return [exe]
-    return [sys.executable, "-m", "pyocd"]
+
+def set_pack_targets(names: tuple[str, ...]) -> None:
+    global pack_targets
+    pack_targets = names
+    invalidate_target_cache()
+
+
+def has_pack_index() -> bool:
+    return device_packs.BUNDLED.is_dir() or device_packs.library().is_dir()
+
+
+def scan_pack_targets() -> tuple[str, ...]:
+    return tuple(sorted(device_packs.active_parts(device_packs.inventory()[1])))
 
 
 def list_installed_packs() -> list[str]:
-    """Return lines from `pyocd pack list` (empty if unavailable)."""
-    import subprocess
+    return sorted(p.filename[:-5] for p in device_packs.inventory()[0])
 
-    try:
-        r = subprocess.run(
-            _pyocd_cmd() + ["pack", "list"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        out = (r.stdout or "") + (r.stderr or "")
-        lines = [ln.rstrip() for ln in out.splitlines() if ln.strip()]
-        return lines
-    except Exception:
-        return []
+
+def update_pack_index() -> int:
+    from cmsis_pack_manager import Cache
+
+    Cache(True, True).cache_descriptors()
+    count = len(Cache(True, True).index)
+    if not count:
+        raise RuntimeError("Empty CMSIS-Pack index")
+    return count
 
 
 def install_pack(pack_id: str) -> tuple[bool, str]:
-    """Install CMSIS pack, e.g. `GigaDevice::GD32F103C8`."""
-    import subprocess
+    """Resolve a part number or unique family prefix in pyOCD's own cache."""
+    from cmsis_pack_manager import Cache
 
-    pack_id = (pack_id or "").strip()
-    if not pack_id:
-        return False, "请输入 Pack ID，例如 Vendor::Part"
-    try:
-        r = subprocess.run(
-            _pyocd_cmd() + ["pack", "install", pack_id],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        msg = (r.stdout or "") + (r.stderr or "")
-        return r.returncode == 0, msg.strip()[-2000:] or (
-            "完成" if r.returncode == 0 else f"退出码 {r.returncode}"
-        )
-    except Exception as exc:
-        return False, str(exc)
+    part = pack_id.strip().split("::")[-1].strip().casefold()
+    if len(part) < 4:
+        return False, "Enter a more specific MCU part number"
+    cache = Cache(True, True)
+    if part.startswith("gd32"):
+        matches = [
+            n
+            for n, item in device_packs.presets().items()
+            if any(k.lower().startswith(part) for k in item["parts"])
+        ]
+        indexed = [k for k in cache.index if k.casefold().startswith(part)]
+        if len(matches) == 1 and (
+            not indexed
+            or all(
+                f"{ref}.pack" == matches[0]
+                for ref in cache.packs_for_devices([cache.index[k] for k in indexed])
+            )
+        ):
+            return True, device_packs.install_preset(matches[0])
+        if len(matches) > 1:
+            return False, "Multiple packs — enter a full part number"
+    if not cache.index:
+        local = device_packs.active_parts(device_packs.inventory()[1])
+        if part in local:
+            return True, local[part][1].filename
+        update_pack_index()
+        cache = Cache(True, True)
+    matches = [k for k in cache.index if k.casefold().startswith(part)]
+    exact = [k for k in matches if k.casefold() == part]
+    packs = cache.packs_for_devices([cache.index[k] for k in exact or matches])
+    if not packs:
+        return False, f"{pack_id} — no match. Update the CMSIS-Pack index."
+    if len(packs) != 1:
+        return False, f"{len(packs)} packs — enter a full part number"
+    cache.download_pack_list(packs)
+    from pyocd.target.pack.pack_target import ManagedPacks
+
+    if packs[0] not in ManagedPacks.get_installed_packs(cache):
+        return False, f"{packs[0]} — download failed"
+    from pathlib import Path
+
+    path = Path(cache.data_path) / packs[0].get_pack_name()
+    if path.is_file():
+        archive = device_packs.inspect_pack(path)
+        if not any(d.name.casefold().startswith(part) for d in archive.parts):
+            return False, f"{pack_id} — no matching device in downloaded Pack"
+        device_packs.activate(archive)
+    return True, str(packs[0])
 
 
 # Back-compat alias

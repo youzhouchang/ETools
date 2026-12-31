@@ -79,6 +79,46 @@ QLabel#hint {{
     color: {text_dim};
     font-size: 11px;
 }}
+QLabel#engineVersion {{
+    color: {text_dim};
+    background: {bg_input};
+    border: 1px solid {border};
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+}}
+QPushButton#manageDevices {{
+    padding: 4px 18px 4px 9px;
+    background: {bg_input};
+}}
+QPushButton#manageDevices:hover {{ border-color: {accent}; }}
+QTreeWidget#deviceTree, QListWidget#vendorList {{
+    background: {bg_input};
+    alternate-background-color: {bg};
+    border: 1px solid {border};
+    border-radius: 6px;
+    outline: none;
+}}
+QTreeWidget#deviceTree:focus, QListWidget#vendorList:focus {{
+    border-color: {accent};
+}}
+QTreeWidget#deviceTree QHeaderView::section {{
+    background: {bg_hover};
+    border: none;
+    border-bottom: 1px solid {border};
+    padding: 6px 8px;
+    font-weight: 600;
+    color: {text};
+}}
+QTreeWidget#deviceTree::item {{
+    padding: 5px 8px;
+    border: none;
+}}
+QTreeWidget#deviceTree::item:hover:!selected {{ background: {bg_hover}; }}
+QTreeWidget#deviceTree::item:selected {{
+    color: {on_accent};
+    background: {accent};
+}}
 QLabel#infoValue {{
     color: {text};
     font-family: "Cascadia Mono", "Consolas", monospace;
@@ -313,8 +353,12 @@ QPlainTextEdit#logView {{
     padding: 6px;
 }}
 
-/* Monospaced communication surfaces. Keep script and generic log editors separate. */
-QPlainTextEdit#logView[ioPane="true"], QPlainTextEdit#txInput, QLineEdit#txInput {{
+QLabel#scriptStatus {{ color: {text_dim}; font-size: 12px; }}
+QLabel#scriptStatus[tone="ok"] {{ color: {success}; font-weight: 600; }}
+QLabel#scriptStatus[tone="error"] {{ color: {danger}; font-weight: 600; }}
+QLabel#scriptStatus[tone="running"] {{ color: {accent}; font-weight: 600; }}
+QPlainTextEdit#serialScript, QPlainTextEdit#logView[ioPane="true"],
+QPlainTextEdit#txInput, QLineEdit#txInput {{
     font-family: "JetBrains Mono", "Cascadia Mono", "Menlo", "Consolas", "DejaVu Sans Mono";
     font-size: 13px;
     background: {io_base};
@@ -334,7 +378,7 @@ QPlainTextEdit#txInput, QLineEdit#txInput {{
     background: {io_input};
     border-left: 3px solid {io_tx};
 }}
-QPlainTextEdit#logView[ioPane="true"]:focus,
+QPlainTextEdit#serialScript:focus, QPlainTextEdit#logView[ioPane="true"]:focus,
 QPlainTextEdit#txInput:focus, QLineEdit#txInput:focus {{
     border-color: {accent};
 }}
@@ -616,6 +660,34 @@ QPushButton#trafficBadgeClear:pressed {{
     color: {on_accent};
     background: {accent};
 }}
+QTabWidget#benchTabs QTabBar::tab {{
+    min-height: 24px;
+    padding: 4px 12px;
+    border: none;
+    color: {text_dim};
+    background: transparent;
+    border-bottom: 2px solid transparent;
+}}
+QTabWidget#benchTabs QTabBar::tab:selected {{
+    background: {bg_input};
+    border-bottom-color: {accent};
+    color: {text};
+    font-weight: 600;
+}}
+QTabWidget#benchTabs QTabBar::tab:hover:!selected {{
+    background: {bg_hover};
+    color: {text};
+}}
+QDialog#activityDialog QLabel#benchSummary {{
+    background: {bg_input};
+    color: {text};
+    padding: 6px 10px;
+    border-radius: 4px;
+    border-left: 3px solid {accent};
+    font-size: 12px;
+}}
+QDialog#activityDialog QLabel#benchSummary[tone="ok"] {{ border-left-color: {success}; }}
+QDialog#activityDialog QLabel#benchSummary[tone="error"] {{ border-left-color: {danger}; }}
 QDialog#activityDialog QTableView, QDialog#activityDialog QTreeWidget {{
     background-color: {log_bg};
     alternate-background-color: {bg_panel};

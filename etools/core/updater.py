@@ -12,8 +12,10 @@ import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 from etools import __version__
 from etools.logger import get_logger
@@ -260,6 +262,7 @@ def download_file(
     timeout: float = 60.0,
     chunk: int = _CHUNK,
     sha256: str = "",
+    cancel_event: Event | None = None,
 ) -> Path:
     """Download *url* to *dest*. Calls progress(received, total) while running.
 
@@ -271,10 +274,17 @@ def download_file(
     hasher = hashlib.sha256()
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
+
+    def check_cancelled():
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+
+    check_cancelled()
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
     received = 0
     total = 0
+    with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as f:
+        tmp = Path(f.name)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw_len = resp.headers.get("Content-Length")
@@ -286,7 +296,9 @@ def download_file(
                 progress(0, total)
             with open(tmp, "wb") as f:
                 while True:
+                    check_cancelled()
                     buf = resp.read(chunk)
+                    check_cancelled()
                     if not buf:
                         break
                     f.write(buf)
@@ -294,12 +306,15 @@ def download_file(
                     received += len(buf)
                     if progress:
                         progress(received, total)
+        if total > 0 and received != total:
+            raise OSError(f"Download incomplete ({received}/{total} bytes)")
         if sha256 and hasher.hexdigest() != sha256.lower():
             raise ChecksumMismatch(
                 f"SHA-256 mismatch: expected {sha256.lower()}, got {hasher.hexdigest()}"
             )
         if not sha256:
             log.warning("no published SHA-256 for %s; integrity not verified", url)
+        check_cancelled()
         tmp.replace(dest)
     except Exception:
         if tmp.exists():

@@ -45,6 +45,7 @@ class ProbePanel(QFrame):
         self.setStyleSheet("QFrame#ProbePanelHost { border: none; background: transparent; }")
         self._probes: list[ProbeInfo] = []
         self._connected = False
+        self._connecting = False
         self._form = embed_form(self, "probe_panel")
         self._form.setObjectName("panel")
         self._bind()
@@ -55,8 +56,14 @@ class ProbePanel(QFrame):
         self.pin_probe.setToolTip(self.bound_uid)
         self._form.layout().insertWidget(2, self.pin_probe)
         self.pin_probe.toggled.connect(self._pin_changed)
+        self.missing_pack = QPushButton()
+        self.missing_pack.setObjectName("accent")
+        self.missing_pack.hide()
+        self._form.layout().insertWidget(3, self.missing_pack)
         self._populate()
         self._wire()
+        self.target_combo.editTextChanged.connect(self.check_support)
+        self.check_support()
 
     def _bind(self) -> None:
         f = self._form
@@ -102,7 +109,7 @@ class ProbePanel(QFrame):
             completer.setCompletionMode(completer.CompletionMode.PopupCompletion)
             completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.target_combo.setCurrentIndex(0)
-        self._restore_target(get_config().default_target)
+        self.restore_target(get_config().default_target)
         for value, label in CONNECT_MODES:
             self.mode_combo.addItem(label, value)
         for value, label in WIRE_PROTOCOLS:
@@ -182,6 +189,8 @@ class ProbePanel(QFrame):
         self.set_probes(self._probes)
 
     def _update_pin(self) -> None:
+        if self._connecting:
+            return
         uid = getattr(self.probe_combo.currentData(), "unique_id", "")
         unique = bool(uid and self.probe_ids().count(uid) == 1)
         self.pin_probe.setEnabled(not self._connected and bool(self.bound_uid or unique))
@@ -194,9 +203,24 @@ class ProbePanel(QFrame):
             self.connect_btn.setEnabled(matched)
             if not matched:
                 self.detail_label.setText(tr("usb.wait", identity=self.bound_uid))
+        elif not self._connected:
+            ambiguous = len(self._probes) > 1 and not unique
+            self.connect_btn.setEnabled(bool(self._probes) and not ambiguous)
+            if ambiguous:
+                self.detail_label.setText(tr("usb.changed"))
+            elif self.detail_label.text() == tr("usb.changed"):
+                self.detail_label.clear()
 
     def retranslate(self) -> None:
+        self.check_support()
         self.pin_probe.setText(tr("usb.probe"))
+        for combo, items, key in (
+            (self.protocol_combo, WIRE_PROTOCOLS, "probe.protocol_"),
+            (self.reset_combo, RESET_TYPES, "probe.reset_"),
+        ):
+            for index, (value, _) in enumerate(items):
+                if value not in {"swd", "jtag", "sw_sysresetreq"}:
+                    combo.setItemText(index, tr(key + value))
         f = self._form
         for obj_name, key in (
             ("lblProbe", "probe.probe"),
@@ -209,7 +233,9 @@ class ProbePanel(QFrame):
             w = f.findChild(QLabel, obj_name)
             if w is not None:
                 w.setText(tr(key))
-        if self._connected:
+        if self._connecting:
+            self.status_label.setText(tr("probe.status_busy"))
+        elif self._connected:
             self.connect_btn.setText(tr("probe.disconnect"))
             self.status_label.setText(tr("probe.status_on"))
         else:
@@ -232,15 +258,26 @@ class ProbePanel(QFrame):
         self.target_combo.editTextChanged.connect(lambda _t: self._remember_knobs())
         self.freq_spin.valueChanged.connect(lambda _v: self._remember_knobs())
 
-    def _restore_target(self, name: str) -> None:
+    def check_support(self):
+        from etools.core import targets
+
+        name = self.build_target_info().target_override.lower()
+        missing = name not in targets.builtin_target_names() and name not in targets.pack_targets
+        self.missing_pack.setText(tr("devices.missing", name=name.upper()[:22]))
+        self.missing_pack.setToolTip(name.upper())
+        self.missing_pack.setVisible(missing and name != "cortex_m")
+
+    def restore_target(self, name: str) -> None:
         name = (name or "").strip()
         if not name:
             return
         idx = self.target_combo.findData(name)
         if idx >= 0:
             self.target_combo.setCurrentIndex(idx)
-        elif name != "cortex_m":
-            # A custom pyOCD target typed by hand last time.
+            # Re-selecting the same editable row can leave a typed override visible.
+            self.target_combo.setEditText(self.target_combo.itemText(idx))
+        else:
+            # Preserve manual overrides and targets hidden from the catalogue.
             self.target_combo.setEditText(name)
 
     def _remember_knobs(self) -> None:
@@ -261,16 +298,14 @@ class ProbePanel(QFrame):
 
     def reload_targets(self) -> None:
         """Refresh target combo after device catalog changes."""
-        current = self.target_combo.currentData()
+        current = self.build_target_info().target_override
         self.target_combo.blockSignals(True)
         self.target_combo.clear()
         for name, label in list_target_choices():
             self.target_combo.addItem(label, name)
-        if current is not None:
-            idx = self.target_combo.findData(current)
-            if idx >= 0:
-                self.target_combo.setCurrentIndex(idx)
+        self.restore_target(current)
         self.target_combo.blockSignals(False)
+        self.check_support()
 
     # ----- public API -----
 
@@ -279,6 +314,9 @@ class ProbePanel(QFrame):
 
     def set_probes(self, probes: list[ProbeInfo]) -> None:
         """Refresh combo, keep selection by unique_id when possible."""
+        if self._connecting or self._connected:
+            # A queued scan may finish after the user has committed to a probe.
+            return
         prev_uid = ""
         if self.probe_combo.currentData() is not None:
             prev_uid = getattr(self.probe_combo.currentData(), "unique_id", "") or ""
@@ -286,16 +324,14 @@ class ProbePanel(QFrame):
         prev_uid = self.bound_uid or prev_uid or get_config().last_probe_uid
 
         self._probes = list(probes)
-        if not self._connected:
-            self.detail_label.clear()
+        self.detail_label.clear()
         if not probes:
             self.probe_combo.blockSignals(True)
             self.probe_combo.clear()
             self.probe_combo.blockSignals(False)
             self.probe_combo.addItem(tr("probe.none"))
             self.probe_combo.setEnabled(False)
-            if not self._connected:
-                self.connect_btn.setEnabled(False)
+            self.connect_btn.setEnabled(False)
             self._update_pin()
             return
 
@@ -310,19 +346,27 @@ class ProbePanel(QFrame):
             restore = -1
         self.probe_combo.setCurrentIndex(restore)
         self.probe_combo.blockSignals(False)
-        self.probe_combo.setEnabled(not self._connected)
-        if not self._connected:
-            self.connect_btn.setEnabled(True)
+        self.connect_btn.setEnabled(True)
         self._update_pin()
 
+    @property
+    def connecting(self) -> bool:
+        return self._connecting
+
+    def _enable_target_controls(self, enabled: bool) -> None:
+        for control in (
+            self.target_combo,
+            self.mode_combo,
+            self.protocol_combo,
+            self.freq_spin,
+            self.reset_combo,
+        ):
+            control.setEnabled(enabled)
+
     def set_connected(self, connected: bool, detail: str = "") -> None:
+        self._connecting = False
         self._connected = connected
-        self.probe_combo.setEnabled(not connected and bool(self._probes))
-        self.target_combo.setEnabled(not connected)
-        self.mode_combo.setEnabled(not connected)
-        self.protocol_combo.setEnabled(not connected)
-        self.freq_spin.setEnabled(not connected)
-        self.reset_combo.setEnabled(not connected)
+        self._enable_target_controls(not connected)
         self.connect_btn.setEnabled(True)
         if connected:
             self.connect_btn.setText(tr("probe.disconnect"))
@@ -344,17 +388,13 @@ class ProbePanel(QFrame):
         self._repolish(self.status_label)
 
     def set_error(self, message: str) -> None:
+        self._connecting = False
         self._connected = False
         self.connect_btn.setText(tr("probe.connect"))
         self.connect_btn.setObjectName("accent")
         set_button_icon(self.connect_btn, "connect", 16)
         self.connect_btn.setEnabled(bool(self._probes))
-        self.probe_combo.setEnabled(bool(self._probes))
-        self.target_combo.setEnabled(True)
-        self.mode_combo.setEnabled(True)
-        self.protocol_combo.setEnabled(True)
-        self.freq_spin.setEnabled(True)
-        self.reset_combo.setEnabled(True)
+        self._enable_target_controls(True)
         self.status_label.setText(tr("probe.status_fail"))
         self.status_label.setObjectName("statusErr")
         self.detail_label.setText(message)
@@ -370,8 +410,11 @@ class ProbePanel(QFrame):
         self._repolish(self.status_label)
 
     def set_connecting(self) -> None:
+        self._connecting = True
+        self._enable_target_controls(False)
         self.pin_probe.setEnabled(False)
         self.probe_combo.setEnabled(False)
+        self.detail_label.clear()
         self.status_label.setText(tr("probe.status_busy"))
         self.status_label.setObjectName("statusWarn")
         self.connect_btn.setEnabled(False)
@@ -398,7 +441,8 @@ class ProbePanel(QFrame):
         text = self.target_combo.currentText().strip()
         data = self.target_combo.currentData()
         # Prefer exact item data; fall back to matching typed text against labels.
-        if data is None:
+        if data is None or text != self.target_combo.itemText(self.target_combo.currentIndex()):
+            data = None
             for i in range(self.target_combo.count()):
                 if self.target_combo.itemText(i).strip().lower() == text.lower():
                     data = self.target_combo.itemData(i)
@@ -424,11 +468,7 @@ class ProbePanel(QFrame):
 
     def apply_target_info(self, target: TargetInfo) -> None:
         """Show *target* in the controls (used when something else drives a connect)."""
-        idx = self.target_combo.findData(target.target_override)
-        if idx >= 0:
-            self.target_combo.setCurrentIndex(idx)
-        else:
-            self.target_combo.setEditText(target.target_override)
+        self.restore_target(target.target_override)
         for combo, value in (
             (self.mode_combo, target.connect_mode),
             (self.protocol_combo, target.wire_protocol),

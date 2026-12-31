@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QStandardPaths, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
@@ -32,36 +32,10 @@ from etools.core.updater import (
 from etools.i18n import tr
 from etools.logger import get_logger
 from etools.ui.markdown import markdown_document
+from etools.ui.runtime import OpRunner
 from etools.ui.styles import Theme, get_theme
 
 log = get_logger("ui.update_dialog")
-
-
-class _AssetDownloader(QObject):
-    """Download one release asset on a worker thread."""
-
-    progressed = Signal(int, int)
-    finished = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, url: str, dest: str, sha256: str = "") -> None:
-        super().__init__()
-        self._url = url
-        self._dest = dest
-        self._sha256 = sha256
-
-    def run(self) -> None:
-        try:
-            path = download_file(
-                self._url,
-                Path(self._dest),
-                progress=lambda r, t: self.progressed.emit(r, t),
-                sha256=self._sha256,
-            )
-            self.finished.emit(str(path))
-        except Exception as exc:  # noqa: BLE001
-            log.exception("download failed")
-            self.failed.emit(str(exc))
 
 
 def _dialog_stylesheet(theme: Theme) -> str:
@@ -137,6 +111,8 @@ def _dialog_stylesheet(theme: Theme) -> str:
 class UpdateAvailableDialog(QDialog):
     """Show release notes (Markdown rendered) and offer a direct download."""
 
+    progressed = Signal(object, object)
+
     def __init__(self, info: UpdateInfo, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.info = info
@@ -206,28 +182,28 @@ class UpdateAvailableDialog(QDialog):
         buttons.accepted.connect(self.accept)
         root.addWidget(buttons)
 
-        self._dl_thread: QThread | None = None
-        self._dl_worker: _AssetDownloader | None = None
+        self._runner = OpRunner(self)
+        self._closing = False
+        self.progressed.connect(self._on_dl_progress, Qt.ConnectionType.QueuedConnection)
         self._progress: QProgressDialog | None = None
-        self._silent_install = False
+        self._verified = False
 
     def _open_release_page(self) -> None:
         if self.info.html_url:
             QDesktopServices.openUrl(QUrl(self.info.html_url))
 
     def _start_download(self) -> None:
-        if self.asset is None:
+        if self.asset is None or self._runner.busy:
             return
         url = str(self.asset.get("browser_download_url") or "")
         if not url:
             return
         name = default_save_name(self.asset)
-        silent_install = bool(is_frozen() and can_auto_install(name))
+        digest = expected_sha256(self.asset, self.info.body)
+        self._verified = bool(digest)
 
         # Always cache the package — never ask for a save location.
-        cache_root = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.CacheLocation
-        )
+        cache_root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
         if not cache_root:
             cache_root = str(Path.home() / ".cache" / "ETools")
         dest_dir = Path(cache_root) / "updates"
@@ -239,9 +215,7 @@ class UpdateAvailableDialog(QDialog):
             dest_dir = Path(tempfile.mkdtemp(prefix="ETools_upd_"))
         dest = str(dest_dir / name)
 
-        self._progress = QProgressDialog(
-            tr("update.downloading"), tr("update.cancel"), 0, 0, self
-        )
+        self._progress = QProgressDialog(tr("update.downloading"), tr("update.cancel"), 0, 0, self)
         self._progress.setWindowTitle(tr("update.download_title"))
         self._progress.setWindowModality(Qt.WindowModality.WindowModal)
         self._progress.setAutoClose(False)
@@ -252,64 +226,81 @@ class UpdateAvailableDialog(QDialog):
         self._progress.canceled.connect(self._cancel_download)
         self._progress.show()
 
-        thread = QThread(self)
-        worker = _AssetDownloader(
-            url, dest, expected_sha256(self.asset or {}, self.info.body)
+        if self.download_btn:
+            self.download_btn.setEnabled(False)
+
+        def download(cancel_event):
+            return str(
+                download_file(
+                    url,
+                    Path(dest),
+                    progress=self.progressed.emit,
+                    sha256=digest,
+                    timeout=15,
+                    cancel_event=cancel_event,
+                )
+            )
+
+        self._runner.start(
+            download, self._on_dl_done, self._on_dl_failed, on_cancel=self._on_cancelled
         )
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progressed.connect(self._on_dl_progress)
-        worker.finished.connect(self._on_dl_done)
-        worker.failed.connect(self._on_dl_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        worker.failed.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        self._dl_thread = thread
-        self._dl_worker = worker
-        self._silent_install = silent_install
-        thread.start()
 
     def _cancel_download(self) -> None:
-        # urllib is not easily interruptible mid-chunk; drop the dialog reference.
-        if self._progress is not None:
-            self._progress = None
+        self._runner.cancel()
+        if self.download_btn and self._runner.busy:
+            self.download_btn.setText(tr("update.cancelling"))
+
+    def _reset_progress(self):
+        progress, self._progress = self._progress, None
+        if progress:
+            progress.reset()
+            progress.hide()
+            progress.deleteLater()
+        if self.download_btn:
+            self.download_btn.setEnabled(True)
+            self.download_btn.setText(tr("update.download"))
+
+    def _on_cancelled(self):
+        self._reset_progress()
+        if self._closing:
+            super().reject()
+
+    def done(self, result):
+        if self._runner.busy:
+            self._closing = True
+            self._cancel_download()
+            return
+        super().done(result)
 
     def _on_dl_progress(self, received: int, total: int) -> None:
-        if self._progress is None:
+        if self._progress is None or self._progress.wasCanceled():
             return
         if total > 0:
             if self._progress.maximum() != 100:
                 self._progress.setMaximum(100)
-            self._progress.setValue(min(100, int(received * 100 / total)))
-            self._progress.setLabelText(
-                tr("update.downloading_pct", pct=int(received * 100 / total))
-            )
+            pct = min(100, received * 100 // total)
+            self._progress.setLabelText(tr("update.downloading_pct", pct=pct))
+            # A modal setValue() pumps GUI events, including completion/cleanup.
+            self._progress.setValue(pct)
         else:
             self._progress.setMaximum(0)
             mb = max(received, 0) // (1024 * 1024)
             self._progress.setLabelText(tr("update.downloading_mb", mb=mb))
 
     def _on_dl_done(self, path: str) -> None:
-        if self._progress is not None:
-            self._progress.close()
-            self._progress = None
+        self._reset_progress()
         self.downloaded_path = path
 
-        if getattr(self, "_silent_install", False):
-            self._apply_install(path)
-            return
-        if can_auto_install(path) and is_frozen():
+        if self._verified and can_auto_install(path) and is_frozen():
             self._offer_auto_install(path)
             return
 
         box = QMessageBox(
             QMessageBox.Icon.Information,
             tr("update.download_title"),
-            tr("update.source_only", path=path)
-            if not is_frozen()
-            else tr("update.download_done", path=path),
+            tr("update.no_digest", path=path)
+            if not self._verified
+            else tr("update.source_only" if not is_frozen() else "update.download_done", path=path),
             QMessageBox.StandardButton.Ok,
             self,
         )
@@ -395,9 +386,7 @@ class UpdateAvailableDialog(QDialog):
         self._apply_install(path)
 
     def _on_dl_failed(self, message: str) -> None:
-        if self._progress is not None:
-            self._progress.close()
-            self._progress = None
+        self._reset_progress()
         box = QMessageBox(
             QMessageBox.Icon.Warning,
             tr("update.download_title"),
@@ -407,8 +396,3 @@ class UpdateAvailableDialog(QDialog):
         )
         box.setStyleSheet(_dialog_stylesheet(self._theme))
         box.exec()
-
-    def closeEvent(self, event) -> None:  # noqa: N802
-        if self._dl_thread is not None and self._dl_thread.isRunning():
-            self._dl_thread.requestInterruption()
-        super().closeEvent(event)

@@ -113,11 +113,18 @@ class PairPage(QWidget):
             "Error",
         ]
         self.log = tree(self.headers)
+        self.log.itemActivated.connect(self.open_event)
+        self.log.setToolTip(label("pair_hint"))
         self.log.setColumnWidth(0, 180)
         self.log.setColumnWidth(5, 145)
         layout.addWidget(self.log)
         self.last = None
         self.rows = []
+
+    def open_event(self, item, column):
+        number = item.text(2 if column == 2 or not item.text(3).isdigit() else 3)
+        if number.isdigit():
+            self.dialog.locate(int(number))
 
     def current(self):
         return self.dialog.capture.offline_pairs or self.center.pairs
@@ -276,6 +283,8 @@ class BatchPage(QWidget):
             self.summary.setText(str(exc))
 
     def result(self, n, name, ok, ms, detail):
+        if self.service.plan is not None:
+            return
         if n == 1:
             self.rows.clear()
             self.log.clear()
@@ -293,6 +302,8 @@ class BatchPage(QWidget):
         self.summary.setText(f"{label('pass')} {self.passed}    {label('fail')} {n - self.passed}")
 
     def finish(self, ok, message):
+        if self.service.plan is not None:
+            return
         if not ok:
             self.summary.setText(self.summary.text() + "  ·  " + message[:256])
         self.update_state()

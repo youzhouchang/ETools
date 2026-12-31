@@ -38,6 +38,12 @@ def test_port_sequences_and_failures(tmp_path):
     add(65000, "b", tx, "TX")
     m.disconnect("b")
     assert m.stats["b"].timeout == 1
+    assert m.session_totals("b").matched == 0
+    add(66000, "b", tx, "TX")
+    add(70000, "b", rx)
+    current = m.session_totals("b")
+    assert current.matched == 1 and current.timeout == 0 and current.p95 == 4
+    assert m.stats["b"].matched == 3 and m.stats["b"].timeout == 1
 
 
 def test_fleet_and_recording(window, tmp_path):

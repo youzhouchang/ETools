@@ -7,7 +7,7 @@ import time
 from collections import deque
 from dataclasses import replace
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -59,9 +59,16 @@ def row(layout, *controls):
 
 
 class Trace(QWidget):
+    picked = Signal(str, object)
+
     def __init__(self):
         super().__init__()
         self.series = {}
+        self.refs = {}
+        self.cursor = None
+        self.setCursor(Qt.CrossCursor)
+        self.setToolTip(tr("bench.pick_point"))
+        self.setFocusPolicy(Qt.StrongFocus)
         self.captions = {}
         self.levels = {}
         self.visible_keys = []
@@ -75,6 +82,50 @@ class Trace(QWidget):
         if self.dirty and self.isVisible():
             self.update()
             self.dirty = False
+
+    def extent(self):
+        groups = [self.series[k] for k in self.visible_keys if self.series.get(k)]
+        if not groups:
+            return None
+        return min(s[0][0] for s in groups), max(s[-1][0] for s in groups)
+
+    def mousePressEvent(self, event):  # noqa: N802
+        extent = self.extent()
+        if not extent or event.button() != Qt.LeftButton:
+            return
+        start, end = extent
+        lane = (self.height() - 24) / len(self.visible_keys)
+        i = int(event.position().y() / lane)
+        if not 0 <= i < len(self.visible_keys):
+            return
+        key = self.visible_keys[i]
+        series = self.series[key]
+        low = min(v for _, v in series)
+        high = max(v for _, v in series)
+
+        def distance(sample):
+            stamp, value = sample
+            x = 12 + (stamp - start) * (self.width() - 24) / max(1, end - start)
+            y = (
+                i * lane
+                + 18
+                + (1 - ((value - low) / (high - low) if high > low else 0.5)) * max(1, lane - 23)
+            )
+            return abs(x - event.position().x()), abs(y - event.position().y())
+
+        index = min(enumerate(series), key=lambda entry: distance(entry[1]))[0]
+        self.picked.emit(key, self.refs[key][index])
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if self.cursor and event.key() in (Qt.Key_Left, Qt.Key_Right):
+            key, ref = self.cursor
+            refs = self.refs.get(key, ())
+            if ref in refs:
+                i = refs.index(ref) + (1 if event.key() == Qt.Key_Right else -1)
+                if 0 <= i < len(refs):
+                    self.picked.emit(key, refs[i])
+                return
+        super().keyPressEvent(event)
 
     def paintEvent(self, event):  # noqa: N802
         p = QPainter(self)
@@ -97,26 +148,43 @@ class Trace(QWidget):
             low = min(v for _, v in series)
             high = max(v for _, v in series)
             key = self.visible_keys[i]
+            readout = f"{series[-1][1]:.6g}"
+            if self.cursor and self.cursor[0] == key and self.cursor[1] in self.refs[key]:
+                j = self.refs[key].index(self.cursor[1])
+                stamp, sample = series[j]
+                readout = f"◆ {sample:.6g}   ·   {stamp / 1000:.3f} ms"
             color = {"warn": "#e99722", "crit": "#f04d50"}.get(self.levels.get(key), COLORS[i])
             p.setPen(QPen(QColor(color), 1.5))
             p.drawText(
                 8,
                 base + 14,
-                f"{self.captions.get(key, key)}   {series[-1][1]:.6g}    [{low:.5g}, {high:.5g}]",
+                f"{self.captions.get(key, key)}   {readout}    [{low:.5g}, {high:.5g}]",
             )
             points = QPolygon()
-            for stamp, v in series:
+            hit = None
+            for j, (stamp, v) in enumerate(series):
                 x = 12 + int((stamp - start) * width / max(1, end - start))
                 ratio = (v - low) / (high - low) if high > low else 0.5
                 y = base + 18 + int((1 - ratio) * max(1, height - 23))
                 points.append(QPoint(x, y))
+                if self.cursor == (key, self.refs[key][j]):
+                    hit = QPoint(x, y)
             if len(points) == 1:
                 p.drawPoint(points[0])
             else:
                 p.drawPolyline(points)
+            if hit is not None:
+                p.setPen(QPen(self.palette().text().color(), 1, Qt.DashLine))
+                p.drawLine(hit.x(), base, hit.x(), int(base + height))
+                p.setBrush(QColor(color))
+                p.drawEllipse(hit, 4, 4)
+                p.setBrush(Qt.NoBrush)
 
 
 class ProtocolLab(QWidget):
+    locate = Signal(object)
+    frame_selected = Signal(object)
+
     def __init__(self, center, history, proto):
         super().__init__()
         self.proto_page = proto
@@ -150,11 +218,23 @@ class ProtocolLab(QWidget):
         )
         hint = QLabel(tr("lab.hint"))
         hint.setWordWrap(True)
+        hint.setObjectName("hint")
         layout.addWidget(hint)
         self.sample = QLineEdit("AA 55 E8 03 19 00")
         self.sample.setMaxLength(3 * 4096 + 16)
+        self.sample.textEdited.connect(self.unlink)
+        self.template.textEdited.connect(self.unlink)
+        self.algo.currentTextChanged.connect(self.unlink)
+        self.skip.valueChanged.connect(self.unlink)
+        self.reverse.toggled.connect(self.unlink)
         self.sample.setPlaceholderText(tr("lab.sample"))
-        row(layout, QLabel("HEX"), self.sample)
+        self.origin = QPushButton(tr("bench.origin"))
+        self.origin.setEnabled(False)
+        self.origin.clicked.connect(lambda: self.locate.emit(self.origin_seq))
+        self.origin_seq = 0
+        self.focus_ref = None
+        self.field_keys = {}
+        row(layout, QLabel("HEX"), self.sample, self.origin)
         self.result = QLabel()
         self.result.setWordWrap(True)
         self.result.setTextFormat(Qt.PlainText)
@@ -167,11 +247,16 @@ class ProtocolLab(QWidget):
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.setMaximumHeight(155)
+        self.table.setMaximumHeight(124)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.cellClicked.connect(self.focus_field)
         layout.addWidget(self.table)
         self.dbc = QLabel()
         self.dbc.setTextFormat(Qt.PlainText)
-        self.bad = QLabel()
+        self.bad = QLabel(tr("bench.point_tip"))
+        self.bad.setObjectName("hint")
         row(
             layout,
             QLabel(tr("lab.signals")),
@@ -189,6 +274,7 @@ class ProtocolLab(QWidget):
         self.list.itemDoubleClicked.connect(self.setup_signal)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.trace = Trace()
+        self.trace.picked.connect(self.pick_point)
         graphs = QHBoxLayout()
         graphs.addWidget(self.list)
         graphs.addWidget(self.trace, 1)
@@ -276,7 +362,108 @@ class ProtocolLab(QWidget):
             name = DETEX_PACKAGE + ("Request" if tx else "DeviceMessage")
         return message_class(self.proto_page.path.text().strip(), name)
 
+    def unlink(self):
+        self.focus_ref = self.trace.cursor = None
+        self.field_keys.clear()
+        self.origin_seq = 0
+        self.origin.setText(tr("bench.origin"))
+        self.origin.setEnabled(False)
+        self.trace.dirty = True
+
+    def focus_field(self, row, column):
+        item = self.table.item(row, 1)
+        if item is None:
+            return
+        name = item.text()
+        key = self.field_keys.get(name)
+        raw = self.table.item(row, 2).text()
+        if raw and self.origin_seq:
+            self.sample.setSelection(int(self.table.item(row, 0).text()) * 3, len(raw))
+        if key and self.focus_ref:
+            self.focus_signal(key, self.focus_ref)
+
+    def focus_signal(self, key, ref):
+        if key not in self.field_keys.values():
+            return
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            if item.data(Qt.UserRole) == key:
+                self.list.setCurrentItem(item)
+                if item.checkState() != Qt.Checked:
+                    if len(self.trace.visible_keys) >= 8:
+                        self.result.setText(tr("bench.limit_signals"))
+                        return
+                    item.setCheckState(Qt.Checked)
+                break
+        self.trace.cursor = (key, ref)
+        self.trace.dirty = True
+
+    def pick_point(self, key, ref):
+        from etools.core.protocol_lab import frame_bytes
+
+        event, data = frame_bytes(self.history().events, ref)
+        if event is None:
+            self.result.setText(tr("bench.evicted"))
+            return
+        if event.source == "serial" and self.options() != self.settings:
+            self.result.setText(tr("bench.apply_layout"))
+            return
+        self.inspect_event(event, data, ref)
+        self.frame_selected.emit((event, data))
+        for row in range(self.table.rowCount()):
+            if self.field_keys.get(self.table.item(row, 1).text()) == key:
+                self.table.selectRow(row)
+                self.focus_field(row, 1)
+                break
+
+    def inspect_event(self, event, data, ref):
+        self.unlink()
+        self.sample.setText(data.hex(" ").upper())
+        if event.source == "can":
+            self.table.setRowCount(0)
+            db = self.center.window.can_page.dbc_database
+            try:
+                signals = (
+                    db.decode(int(event.peer, 16), data, is_extended=len(event.peer) == 8)
+                    if db
+                    else []
+                )
+            except ValueError:
+                signals = []
+            rows = []
+            ranges = (
+                db.byte_ranges(int(event.peer, 16), is_extended=len(event.peer) == 8)
+                if signals
+                else {}
+            )
+            for sig in signals:
+                name = f"{sig.message}.{sig.name} {sig.unit}".strip()
+                self.field_keys[name] = f"{event.peer}.{name}"
+                start, stop = ranges[sig.name]
+                rows.append((start, name, data[start:stop], sig.value))
+            self.display_rows(rows)
+            self.result.setText(
+                f"CAN  {event.peer}   ·   {len(data)} B   ·   DBC" if rows else tr("bench.no_dbc")
+            )
+        else:
+            self.inspect(tx=event.direction == "TX")
+            for i in range(self.table.rowCount()):
+                name = self.table.item(i, 1).text()
+                self.field_keys[name] = f"{event.peer}.{name}"
+        self.origin_seq = event.seq
+        self.origin.setText(tr("bench.back", seq=event.seq))
+        self.origin.setEnabled(True)
+        applied = event.source == "can" or self.options() == self.settings
+        self.focus_ref = ref if applied and event.direction == "RX" else None
+        if self.focus_ref:
+            for key in self.field_keys.values():
+                if key in self.trace.visible_keys:
+                    self.trace.cursor = (key, ref)
+                    break
+            self.trace.dirty = True
+
     def inspect(self, tx=False):
+        self.unlink()
         self.table.setRowCount(0)
         try:
             data = bytes.fromhex(self.sample.text())
@@ -286,14 +473,19 @@ class ProtocolLab(QWidget):
             self.result.setText(str(exc))
             return
         self.result.setText(f"✓ {len(data)} B   ·   {decoder.algorithm}")
-        self.table.setRowCount(len(decoder.rows))
-        for i, (pos, name, chunk, val) in enumerate(decoder.rows):
-            for col, value in enumerate((pos, name, chunk.hex(" ").upper(), val)):
+        self.display_rows(decoder.rows)
+
+    def display_rows(self, rows):
+        self.table.setRowCount(len(rows))
+        for i, (pos, name, chunk, val) in enumerate(rows):
+            for col, value in enumerate(
+                (pos if pos is not None else "—", name, chunk.hex(" ").upper(), val)
+            ):
                 item = QTableWidgetItem(str(value))
                 item.setToolTip(str(value))
                 self.table.setItem(i, col, item)
         self.table.setColumnWidth(
-            1, min(390, max(140, max((len(r[1]) for r in decoder.rows), default=0) * 8))
+            1, min(390, max(140, max((len(r[1]) for r in rows), default=0) * 8))
         )
 
     def load_dbc(self):
@@ -336,7 +528,7 @@ class ProtocolLab(QWidget):
             self.replot()
 
     def replot(self):
-        self.reset()
+        self.reset(keep_selection=True)
         for event in self.history().events:
             if event.direction == "RX" and event.source in ("serial", "can"):
                 self.pending.append(event)
@@ -348,13 +540,16 @@ class ProtocolLab(QWidget):
         while self.pending:
             event = self.pending[0]
             if event.source == "serial" and len(event.data) - self.offset > 256:
-                self.decode(replace(event, data=event.data[self.offset : self.offset + 256]))
+                self.decode(
+                    replace(event, data=event.data[self.offset : self.offset + 256]), self.offset
+                )
                 self.offset += 256
             else:
                 self.pending.popleft()
                 self.queued -= len(event.data)
                 self.decode(
-                    replace(event, data=event.data[self.offset :]) if self.offset else event
+                    replace(event, data=event.data[self.offset :]) if self.offset else event,
+                    self.offset,
                 )
                 self.offset = 0
             if time.monotonic() >= deadline:
@@ -362,13 +557,16 @@ class ProtocolLab(QWidget):
                 return
         self.batch.stop()
 
-    def reset(self):
+    def reset(self, *, keep_selection=False):
+        if not keep_selection:
+            self.unlink()
         self.batch.stop()
         self.pending.clear()
         self.offset = self.queued = 0
         self.decoders.clear()
         self.list.clear()
         self.trace.series.clear()
+        self.trace.refs.clear()
         self.trace.captions.clear()
         self.trace.levels.clear()
         self.calibration = {}
@@ -378,7 +576,7 @@ class ProtocolLab(QWidget):
         path = self.center.window.can_page.dbc_path.text()
         self.dbc.setToolTip(path)
         self.dbc.setText(f"DBC · {len(db.messages)}" if db else ("DBC ⚠" if path else "DBC —"))
-        self.bad.setText("")
+        self.bad.setText(tr("bench.point_tip"))
         self.invalid = 0
 
     def select(self, item):
@@ -415,7 +613,7 @@ class ProtocolLab(QWidget):
         dash._persist()
         self.replot()
 
-    def push(self, key, stamp, value):
+    def push(self, key, stamp, value, ref=None):
         if not math.isfinite(value) or abs(value) > 1e300:
             return
         series = self.trace.series
@@ -432,6 +630,7 @@ class ProtocolLab(QWidget):
                 return
         if key not in series:
             series[key] = deque(maxlen=2048)
+            self.trace.refs[key] = deque(maxlen=2048)
             self.creating = True
             item = QListWidgetItem(key.replace(".payload.response.status.", "."), self.list)
             item.setData(Qt.UserRole, key)
@@ -452,6 +651,7 @@ class ProtocolLab(QWidget):
             flag = {"low": "↓", "high": "↑"}.get(direction, "")
             self.trace.captions[key] = f"{flag} {spec.title or key}  {spec.unit}"
         series[key].append((stamp, value))
+        self.trace.refs[key].append(ref)
         self.trace.dirty = True
 
     def feed(self, event):
@@ -468,17 +668,26 @@ class ProtocolLab(QWidget):
             return
         self.decode(event)
 
-    def decode(self, event):
+    def decode(self, event, offset=0):
         if event.source == "serial":
-            if event.peer not in self.decoders:
-                if len(self.decoders) >= 32:
+            stream = (event.slot, event.peer)
+            if stream not in self.decoders or self.decoders[stream][0] != event.session:
+                if stream not in self.decoders and len(self.decoders) >= 32:
                     return
-                self.decoders[event.peer] = WireDecoder(*self.settings, proto=self.proto_cls)
-            decoder = self.decoders[event.peer]
+                self.decoders[stream] = (
+                    event.session,
+                    WireDecoder(*self.settings, proto=self.proto_cls),
+                )
+            _, decoder = self.decoders[stream]
             before = decoder.errors
-            for frame in decoder.feed(event.data):
+            last = 0
+            for frame, end, size in decoder.frames(event.data):
+                last = offset + end
+                ref = (event.seq, offset + end, size)
                 for key, value in frame.items():
-                    self.push(f"{event.peer}.{key}", event.elapsed_us, value)
+                    self.push(f"{event.peer}.{key}", event.elapsed_us, value, ref)
+            if last and decoder.dynamic and not decoder.header:
+                self.history().frame_index.remember(event.seq, decoder.signature, last)
             if decoder.errors != before:
                 self.invalid += decoder.errors - before
                 self.bad.setText(f"{tr('lab.errors')} {self.invalid}")
@@ -492,7 +701,9 @@ class ProtocolLab(QWidget):
                 return
             for sig in db.decode(arb, event.data, is_extended=len(event.peer) == 8):
                 key = f"{event.peer}.{sig.message}.{sig.name} {sig.unit}".strip()
-                self.push(key, event.elapsed_us, sig.value)
+                self.push(
+                    key, event.elapsed_us, sig.value, (event.seq, len(event.data), len(event.data))
+                )
 
 
 class ProtoPage(QWidget):

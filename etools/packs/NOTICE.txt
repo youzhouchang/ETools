@@ -1,0 +1,18 @@
+ETools bundled CMSIS device packs
+
+The following unmodified archives retain their upstream notices and licenses.
+The original license files are also provided alongside the archives.
+
+Keil.STM32G4xx_DFP.2.2.0.pack
+https://www.keil.com/pack/Keil.STM32G4xx_DFP.2.2.0.pack
+Apache-2.0 AND BSD-3-Clause, see STM32G4-LICENSE.txt (upstream LICENSES)
+SHA-256 092a8700e79d65fd0d7ffe50e6140ce71e3162cecc0cbcf14db5714a086fcc00
+
+NordicSemiconductor.nRF_DeviceFamilyPack.8.44.1.pack
+https://developer.nordicsemi.com/nRF5_SDK/pieces/nRF_DeviceFamilyPack/NordicSemiconductor.nRF_DeviceFamilyPack.8.44.1.pack
+BSD-3-Clause, see Nordic-LICENSE.txt (upstream License/license.txt)
+SHA-256 95136b57a8310ba367aa46cb66c8d149561fc7876c5f3736f323a9dbfb8f559e
+
+gd32.json contains part numbers, core, memory sizes in bytes and SHA-256
+digests for downloads from https://gd32mcu.com/data/documents/pack/ .
+GigaDevice archives are not distributed with ETools.

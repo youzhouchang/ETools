@@ -123,6 +123,11 @@ def test_probe_binding_blocks_fallback_and_survives_restart(qapp):
     panel.pin_probe.setChecked(False)
     panel.select_probe("ID2")
     assert panel.probe_combo.currentData().unique_id == "ID2"
+    panel.set_probes([a, a, b])
+    panel.select_probe("ID1")
+    assert not panel.connect_btn.isEnabled()
+    panel.select_probe("ID2")
+    assert panel.connect_btn.isEnabled()
 
 
 def test_timeline_incremental_eviction_and_mcp_jobs(qapp, monkeypatch):

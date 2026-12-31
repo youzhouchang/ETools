@@ -36,6 +36,18 @@ def test_load_probe_panel(qapp):
     assert p.target_combo.count() > 0
 
 
+def test_appending_program_log_keeps_selection(qapp):
+    from etools.ui.widgets.log_panel import LogPanel
+
+    panel = LogPanel()
+    panel.append("first")
+    panel.view.selectAll()
+    selected = panel.view.textCursor().selectedText()
+    panel.append("second")
+    assert selected and panel.view.textCursor().selectedText() == selected
+    panel.close()
+
+
 def test_hex_read_button_fits_longest_action(qapp):
     from etools.ui.widgets.hex_preview import HexPreviewPanel
 

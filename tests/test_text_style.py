@@ -480,3 +480,31 @@ def test_apply_all_ignores_deleted_qt_views_with_live_python_references(qapp):
     assert stale not in TextStyler.live()
     current = TextStyler(_view())
     current.apply_to_all()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_theme_switch_protects_widget_enumeration_and_restores_gc(enabled):
+    import gc
+
+    from etools.ui.styles import apply_stylesheet
+
+    class App:
+        def styleSheet(self):
+            return ""
+
+        def topLevelWidgets(self):
+            assert not gc.isenabled()
+            return []
+
+        def setStyleSheet(self, sheet):
+            assert not gc.isenabled()
+            raise RuntimeError("style failure")
+
+    previous = gc.isenabled()
+    try:
+        (gc.enable if enabled else gc.disable)()
+        with pytest.raises(RuntimeError, match="style failure"):
+            apply_stylesheet(App(), "dark")
+        assert gc.isenabled() == enabled
+    finally:
+        (gc.enable if previous else gc.disable)()

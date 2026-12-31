@@ -350,3 +350,112 @@ def test_serial_link_write_ignores_previous_session_and_rejects_short_write():
     with pytest.raises(OSError, match="short"):
         link.write(b"new", epoch=link.epoch)
     assert calls == [b"new"]
+
+
+def test_script_waits_for_actual_write_and_captures_early_reply(page, qapp, monkeypatch):
+    from etools.i18n import tr
+
+    page._on_port_opened("COM3")
+    page.mode_combo.setCurrentIndex(page.mode_combo.findData("hex"))
+    page.ending.setCurrentIndex(page.ending.findData("none"))
+    page.checksum.setCurrentIndex(page.checksum.findData("none"))
+    writes = []
+    release = threading.Event()
+
+    def slow(data, **kw):
+        writes.append(data)
+        release.wait(2)
+
+    monkeypatch.setattr(page._link, "write", slow)
+    page.script_edit.setPlainText('send "AT#INFO"\nexpect "OK" 50\nexpect "# " 50')
+    page._on_script_run()
+    try:
+        wait_for(qapp, lambda: bool(writes))
+        assert writes == [b"AT#INFO"]
+        time.sleep(0.08)
+        qapp.processEvents()
+        assert page._script_running and page._script_index == 1
+        page._on_rx(b"OK# ")
+        assert page.lua_take_rx() == b"OK# "
+    finally:
+        release.set()
+    wait_for(qapp, lambda: not page._script_running)
+    assert page.script_status.text() == tr("serial.script.done")
+    assert not page.script_edit.isReadOnly()
+
+
+def test_one_reply_cannot_satisfy_two_expect_steps(page, qapp):
+    from etools.i18n import tr
+
+    page._on_port_opened("COM3")
+    page.script_edit.setPlainText('expect "OK" 1000\nexpect "OK" 40')
+    page._on_script_run()
+    page._on_rx(b"O")
+    page._on_rx(b"K")
+    wait_for(qapp, lambda: not page._script_running)
+    assert page.script_status.text() == tr("serial.script.timeout")
+    assert page.lua_take_rx() == b"OK"
+
+
+def test_cancelled_backlog_reclaims_queue_and_does_not_transmit(page, qapp, monkeypatch):
+    page._on_port_opened("COM3")
+    writes = []
+    release = threading.Event()
+
+    def slow(data, **kwargs):
+        writes.append(data)
+        release.wait(2)
+
+    monkeypatch.setattr(page._link, "write", slow)
+    first = page.enqueue_write(b"active")
+    try:
+        wait_for(qapp, lambda: bool(writes))
+        assert not first.cancel()
+        future = page.enqueue_write(b"discard")
+        assert future.cancel()
+    finally:
+        release.set()
+    wait_for(qapp, lambda: not page.writer.pending)
+    assert page.writer.size == 0 and writes == [b"active"]
+
+
+def test_script_check_works_offline_without_sending(page):
+    page.script_edit.setPlainText('send "AT"\nexpect "# "')
+    page.script_check.click()
+    assert not page._script_running and not page.writer.pending
+    assert "2" in page.script_status.text()
+    assert page.script_status.property("tone") == "ok"
+    page.script_edit.setPlainText("wait 100\nBAD")
+    assert page.script_status.property("tone") == "idle"
+    page.script_check.click()
+    assert page.script_status.property("tone") == "error"
+    assert page.script_edit.textCursor().selectedText() == "BAD"
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a POSIX pseudo-terminal")
+def test_script_round_trip_on_pseudo_terminal(page, qapp):
+    import select
+
+    from etools.i18n import tr
+
+    master, slave = os.openpty()
+    try:
+        port = os.ttyname(slave)
+        page.ending.setCurrentIndex(page.ending.findData("none"))
+        page.checksum.setCurrentIndex(page.checksum.findData("none"))
+        page._link.open(port)
+        page._on_port_opened(port)
+        page.script_edit.setPlainText('send "AT#INFO"\nexpect "OK" 1500\nexpect "# " 1500')
+        page._on_script_run()
+        wait_for(qapp, lambda: select.select([master], [], [], 0)[0])
+        assert os.read(master, 128) == b"AT#INFO"
+        os.write(master, b"O")
+        wait_for(qapp, lambda: page._expect_rx == b"O")
+        os.write(master, b"K\r\n# ")
+        wait_for(qapp, lambda: not page._script_running)
+        assert page.script_status.text() == tr("serial.script.done")
+        assert page.lua_take_rx() == b"OK\r\n# "
+    finally:
+        page._mark_closed()
+        os.close(master)
+        os.close(slave)

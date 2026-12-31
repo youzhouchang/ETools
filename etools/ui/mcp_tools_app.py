@@ -39,6 +39,8 @@ def register(ctx: McpContext, add: Adder) -> None:
             if e.seq > (after or 0)
             and (not args.get("source") or e.source == args["source"])
             and (not args.get("peer") or e.peer == args["peer"])
+            and (not args.get("slot") or e.slot == args["slot"])
+            and (not args.get("group") or e.group == args["group"])
         ]
         more = after is not None and len(rows) > limit
         rows = rows[-limit:] if after is None else rows[:limit]
@@ -62,6 +64,8 @@ def register(ctx: McpContext, add: Adder) -> None:
             "limit": {"type": "integer", "description": "1–32"},
             "source": {"type": "string", "enum": ["serial", "can", "ethernet", "rtt", "mark"]},
             "peer": {"type": "string"},
+            "slot": {"type": "string", "description": "Recorded serial slot, e.g. serial2."},
+            "group": {"type": "string", "description": "Device group at capture time."},
         },
     )
 

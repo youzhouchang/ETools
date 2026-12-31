@@ -69,6 +69,7 @@ def test_record_marks_order_and_eviction(tmp_path):
 
 @pytest.fixture
 def window(monkeypatch, tmp_path):
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
 
     from etools import config
@@ -86,6 +87,7 @@ def window(monkeypatch, tmp_path):
     yield w
     w.close()
     w.deleteLater()
+    app.sendPostedEvents(w, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 

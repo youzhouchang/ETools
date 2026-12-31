@@ -73,6 +73,9 @@ def test_packaging_installs_project_dependencies():
     assert '.[packaging]' in windows
     assert 'collect_submodules("can")' in spec
     assert 'collect_submodules("lupa")' in spec
+    for check in ("https", "packs", "protobuf", "bench"):
+        assert f"--self-test-{check}" in linux and f"--self-test-{check}" in windows
+    assert 'project_root / "LICENSE"' in spec
 
 
 def test_pyproject_version_matches_app_version():

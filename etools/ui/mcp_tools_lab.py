@@ -38,6 +38,9 @@ def event_view(e):
         "source": e.source,
         "direction": e.direction,
         "peer": e.peer[:96],
+        "slot": e.slot,
+        "group": e.group,
+        "session": e.session,
         "label": e.label[:96],
         "size": len(e.data),
         "hex": e.data[:128].hex(" "),
@@ -45,11 +48,15 @@ def event_view(e):
     }
 
 
-def report(pairs, peer="", limit=20):
+def report(pairs, peer="", limit=20, *, sessions=None):
     ports = {}
     for port, t in pairs.stats.items():
         if peer and peer != port:
             continue
+        if sessions is not None:
+            if port not in sessions or pairs.sessions.get(port) != sessions[port]:
+                continue
+            t = pairs.session_totals(port)
         ports[port] = {
             "sent": t.sent,
             "received": t.received,
@@ -135,6 +142,71 @@ def register(ctx, register_tool):
         register_tool(name, description, safe, *schema)
 
     center = ctx.window.activity
+
+    def inspect_frame(args):
+        from etools.core.protocol_lab import WireDecoder, frame_for_event
+
+        events, index, settings, proto, tx_proto, db = ctx.gui(
+            lambda: (
+                tuple(center.timeline.events),
+                center.timeline.frame_index,
+                center.layout_options,
+                center.layout_proto,
+                center.pairs.types.get("TX"),
+                ctx.window.can_page.dbc_database,
+            )
+        )
+        event = next((e for e in events if e.seq == args["seq"]), None)
+        if not event:
+            raise ToolError("Event not retained. Check timeline_read or capture_replay.")
+        result = {"event": event_view(event), "fields": {}}
+        if event.source == "can":
+            if not db:
+                raise ToolError("Load a DBC file first")
+            fields = db.decode(int(event.peer, 16), event.data, is_extended=len(event.peer) == 8)
+            result["fields"] = {
+                f"{s.message}.{s.name} {s.unit}".strip(): s.value for s in fields[:128]
+            }
+            ranges = db.byte_ranges(int(event.peer, 16), is_extended=len(event.peer) == 8)
+            result["byte_ranges"] = {
+                f"{s.message}.{s.name} {s.unit}".strip(): ranges[s.name] for s in fields[:128]
+            }
+            result["truncated"] = len(fields) > 128
+            result["ok"] = bool(fields)
+            return result
+        if event.source != "serial" or not settings:
+            raise ToolError("Select a serial event and apply a protocol layout first")
+        if event.direction == "TX" and settings[0].strip() == codec.DETEX_LAYOUT:
+            proto = tx_proto
+            if proto is None:
+                raise ToolError("DeteXLight Request type unavailable. Check the applied schema.")
+        decoder = WireDecoder(*settings, proto=proto)
+        raw, ref = frame_for_event(events, event, decoder, index)
+        if not ref:
+            return {**result, "ok": False, "error": "No valid complete frame overlaps this event"}
+        decoder.inspect(raw)
+        result.update(
+            ok=True,
+            end_seq=ref[0],
+            end_offset=ref[1],
+            frame_hex=raw.hex(" "),
+            fields={k: str(v)[:128] for _, k, _, v in decoder.rows[:96]},
+            byte_ranges={
+                k: (pos, pos + len(raw)) for pos, k, raw, _ in decoder.rows[:96] if pos is not None
+            },
+            truncated=len(decoder.rows) > 96,
+        )
+        return result
+
+    add(
+        "frame_inspect",
+        "Inspect the first matching serial frame or CAN signals for a retained "
+        "timeline seq using the applied protocol layout or DBC. byte_ranges gives "
+        "zero-based [start, end) in the full frame. No writes.",
+        inspect_frame,
+        {"seq": NUMBER},
+        ("seq",),
+    )
 
     def path(args):
         return ctx.path_policy().resolve_input(args["schema"], "proto")
@@ -406,4 +478,141 @@ def register(ctx, register_tool):
             "timeout_ms": NUMBER,
         },
         ("path",),
+    )
+
+
+def bench_diagnostics(ctx, args):
+    """Evaluate ordered checks against a single GUI snapshot, without operating a link."""
+    from etools.core.bench_plan import SLOTS, GroupWindow
+
+    group = args.get("group", "")
+    steps = args.get(
+        "steps",
+        ["links", "rx", "transactions", "suite"] if group else ["links", "transactions", "suite"],
+    )
+    if (
+        not 1 <= len(steps) <= 4
+        or any(s not in ("links", "rx", "transactions", "suite") for s in steps)
+        or len(set(steps)) != len(steps)
+    ):
+        raise ToolError("Choose 1..4 distinct steps: links, rx, transactions, suite")
+    if "rx" in steps and not group:
+        raise ToolError("RX comparison requires a group from bench_list")
+
+    def snapshot():
+        center = ctx.window.activity
+        keys = {
+            slot: center.pages[slot].connection_key()
+            for slot in SLOTS
+            if slot in center.pages and (not group or center.groups.get(slot) == group)
+        }
+        links = {
+            slot: {
+                "open": key is not None,
+                "port": key[0] if key else center.pages[slot]._selected_port(),
+                "session": center.session_id(slot),
+                "last_close_seq": center.last_close_seq.get(slot, 0),
+            }
+            for slot, key in keys.items()
+        }
+        sessions = {
+            link["port"]: (slot, link["session"]) for slot, link in links.items() if link["open"]
+        }
+        report_data = ctx.plans.report
+        if report_data and any(ctx.plans.connections.get(s) != k for s, k in keys.items()):
+            report_data = {}
+        return (
+            links,
+            tuple(center.timeline.events),
+            report(center.pairs, limit=1, sessions=sessions),
+            {
+                k: report_data[k]
+                for k in ("job_id", "suite", "state", "passed", "failed", "skipped", "ok")
+                if k in report_data
+            },
+            (time.monotonic_ns() - center.timeline.origin) // 1000,
+            center.timeline.dropped,
+        )
+
+    links, events, stats, suite, now, dropped = ctx.gui(snapshot)
+    if not links:
+        raise ToolError("Unknown group. Call bench_list.")
+    checks = []
+    for step in steps:
+        if step == "links":
+            offline = [s for s, x in links.items() if not x["open"]]
+            state = "fail" if offline else "pass"
+            detail = {"offline": offline}
+        elif step == "rx":
+            marker = next(
+                (
+                    e
+                    for e in reversed(events)
+                    if (
+                        e.seq == args["after_seq"]
+                        if "after_seq" in args
+                        else e.source == "mark" and e.group == group
+                    )
+                ),
+                None,
+            )
+            if not marker:
+                raise ToolError(
+                    "No retained anchor. Give after_seq or run group observation first."
+                )
+            try:
+                window = GroupWindow(
+                    group,
+                    links,
+                    marker,
+                    bytes.fromhex(args.get("match_hex", "")),
+                    args.get("window_ms", 2000),
+                )
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            for slot, link in links.items():
+                if link["last_close_seq"] >= marker.seq:
+                    window.errors[slot] = "Serial connection changed. Start a new observation."
+            for event in events:
+                link = links.get(event.slot)
+                if (
+                    link
+                    and event.session == link["session"]
+                    and (not link["open"] or event.peer == link["port"])
+                ):
+                    window.feed(event)
+            detail = window.result()
+            state = "pass"
+            if detail["missing"]:
+                state = "fail" if window.errors or now >= window.deadline else "pending"
+        elif step == "transactions":
+            ports = {x["port"] for x in links.values()}
+            detail = {p: v for p, v in stats["ports"].items() if p in ports}
+            problems = ("timeouts", "crc_errors", "malformed", "failed", "unmatched")
+            if any(v[k] for v in detail.values() for k in problems):
+                state = "fail"
+            elif any(v["pending"] for v in detail.values()):
+                state = "pending"
+            else:
+                covered = len(detail) == len(links) and all(v["matched"] for v in detail.values())
+                state = "pass" if covered else "unknown"
+        else:
+            detail = suite
+            state = (
+                "unknown"
+                if not suite
+                else "pending"
+                if suite["state"] == "running"
+                else "pass"
+                if suite.get("ok")
+                else "fail"
+            )
+        checks.append(dict(step=step, state=state, detail=detail))
+    return dict(
+        template="bench",
+        group=group,
+        slots=links,
+        checks=checks,
+        ok=all(c["state"] == "pass" for c in checks),
+        timeline_dropped=dropped,
     )

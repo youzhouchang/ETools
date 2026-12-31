@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import gc
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -228,11 +229,17 @@ def apply_stylesheet(app, sheet: str) -> None:
     """Hold top-level Python widgets alive while Qt repolishes their children."""
     if app.styleSheet() == sheet:
         return
-    # StyleChange calls back into Python. Cyclic collection during those calls can
-    # otherwise destroy an unreferenced window while Qt is traversing its widgets.
-    windows = app.topLevelWidgets()
-    app.setStyleSheet(sheet)
-    del windows
+    # Even constructing topLevelWidgets() can allocate Python wrappers and
+    # trigger collection while Qt is iterating a native list of widget pointers.
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        windows = app.topLevelWidgets()
+        app.setStyleSheet(sheet)
+        del windows
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def theme_combo_stylesheet(t: Theme) -> str:

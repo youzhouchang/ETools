@@ -13,7 +13,8 @@ from threading import Lock, Thread
 
 from etools.core.timeline import Event
 
-MAGIC = b'{"etools_capture":1}\n'
+LEGACY_MAGIC = b'{"etools_capture":1}\n'
+MAGIC = b'{"etools_capture":2}\n'
 MAX_LINE = 18 * 1024 * 1024
 
 
@@ -108,7 +109,7 @@ def file_key(stat):
 
 def read_capture(path, *, index=None, after=0):
     with open(path, "rb") as file:
-        if file.readline(128) != MAGIC:
+        if file.readline(128) not in (LEGACY_MAGIC, MAGIC):
             raise ValueError("Invalid ETools capture")
         seq, elapsed, start = 0, 0, 2
         if index is not None:
@@ -133,6 +134,12 @@ def read_capture(path, *, index=None, after=0):
                         isinstance(s, str) and len(s.encode()) <= 4096
                         for s in (e.utc, e.peer, e.label)
                     )
+                    or e.slot not in ("", "serial", *(f"serial{i}" for i in range(2, 9)))
+                    or not isinstance(e.group, str)
+                    or len(e.group) > 32
+                    or (e.group and not e.group.isprintable())
+                    or type(e.session) is not int
+                    or not 0 <= e.session < 2**63
                     or len(e.data) > 8 * 1024 * 1024
                 ):
                     raise ValueError

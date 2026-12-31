@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import math
-import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from typing import Any
-
-from PySide6.QtCore import QObject, Qt, Slot
 
 from etools.core import script_store
 from etools.core.lua_host import LuaError, LuaHost
@@ -21,67 +16,13 @@ from etools.ui.script_service import script_service
 Adder = Callable[..., None]
 
 MAX_SOURCE_BYTES = 200 * 1024
-MAX_OUTPUT_CHARS = 64 * 1024
 _DEFAULT_TIMEOUT_S = 30.0
 _MAX_TIMEOUT_S = 600.0
 
 
-class _Recorder(QObject):
-    """Collects the script's log lines and its final result (thread safe)."""
-
-    def __init__(self, parent) -> None:
-        super().__init__(parent)
-        self._lock = threading.Lock()
-        self._lines: deque[str] = deque(maxlen=2000)
-        self.total = self.failed = 0
-        self.failure = ""
-        self.finished: tuple[bool, str] | None = None
-
-    def start(self) -> None:
-        with self._lock:
-            self._lines.clear()
-            self.finished = None
-            self.total = self.failed = 0
-            self.failure = ""
-
-    @Slot(int, str, bool, float, str)
-    def case(self, index, name, ok, duration, detail):
-        with self._lock:
-            self.total += 1
-            if not ok:
-                self.failed += 1
-                self.failure = f"{name}: {detail}"[:160]
-
-    def summary(self):
-        with self._lock:
-            return {"total": self.total, "failed": self.failed, "last_failure": self.failure}
-
-    @Slot(str)
-    def log(self, line: str) -> None:
-        with self._lock:
-            self._lines.append(str(line))
-
-    @Slot(bool, str)
-    def done(self, ok: bool, message: str) -> None:
-        with self._lock:
-            self.finished = (bool(ok), str(message))
-
-    def output(self) -> tuple[str, bool]:
-        with self._lock:
-            text = "\n".join(self._lines)
-        if len(text) > MAX_OUTPUT_CHARS:
-            return text[-MAX_OUTPUT_CHARS:], True
-        return text, False
-
-
 def register(ctx: McpContext, add: Adder) -> None:
     service = script_service()
-    # Only append to locked Python data here. A completed host thread must include
-    # its final test results even when the GUI event queue is backed up.
-    recorder = _Recorder(ctx.window)
-    service.log.connect(recorder.log, Qt.ConnectionType.DirectConnection)
-    service.case.connect(recorder.case, Qt.ConnectionType.DirectConnection)
-    service.done.connect(recorder.done, Qt.ConnectionType.DirectConnection)
+    recorder = ctx.plans.recorder
 
     def load(args: dict[str, Any]) -> tuple[str, str]:
         """``(label, source)`` from ``name`` or ``source``."""
@@ -219,7 +160,7 @@ def register(ctx: McpContext, add: Adder) -> None:
         timed_out = not finished
         if timed_out:
             service.stop()
-            service.host.wait(3.0)
+            service.host.wait()
         output, truncated = recorder.output()
         ok, message = recorder.finished or (False, "still running")
         out: dict[str, Any] = {
@@ -254,100 +195,64 @@ def register(ctx: McpContext, add: Adder) -> None:
     )
 
     def plan(args):
-        if not service.available():
-            raise ToolError("Lua is unavailable. Install lupa.")
-        cases = args["cases"]
-        repeat = args.get("repeat", 1)
-        if not 1 <= repeat <= 1000 or not 1 <= len(cases) <= 32 or repeat * len(cases) > 1000:
-            raise ToolError("Provide 1..32 cases and at most 1000 runs")
-        checked = []
-        for case in cases:
-            if (
-                not isinstance(case, dict)
-                or bool(case.get("source")) == bool(case.get("name"))
-                or set(case) - {"source", "name", "label", "expect"}
-                or not all(isinstance(v, str) for v in case.values())
-            ):
-                raise ToolError(
-                    "Give either Lua source or a saved name, and optional label and expect"
-                )
-            _, source = load(case)
-            error = LuaHost.check_syntax(source)
-            if error:
-                raise ToolError(f"Lua syntax error: {error}")
-            checked.append(
-                (case.get("label", case.get("name", "case"))[:64], source, case.get("expect", ""))
-            )
-        timeout = args.get("timeout_s", 10)
-        if not 1 <= timeout <= 60:
-            raise ToolError("Use timeout_s between 1 and 60")
-        total = repeat * len(checked)
+        from etools.core.bench_plan import prepare
 
-        def run(job):
-            passed = failed = total_checks = failed_checks = 0
-            durations = []
-            rows = []
-            try:
-                for index in range(total):
-                    if job.cancelled:
-                        break
-                    ctx.require_control()
-                    label, source, expected = checked[index % len(checked)]
-                    job.update(index * 100 // total, f"{index + 1}/{total} {label}")
-                    start = time.monotonic()
-                    result = script_run({"source": source, "timeout_s": timeout}, job)
-                    if result is None or job.cancelled:
-                        break
-                    checks = result["tests"]
-                    total_checks += checks["total"]
-                    failed_checks += checks["failed"]
-                    duration = round((time.monotonic() - start) * 1000, 2)
-                    durations.append(duration)
-                    ok = result["ok"] and not checks["failed"] and expected in result["output"]
-                    passed += int(ok)
-                    failed += int(not ok)
-                    if not ok or len(rows) < 16:
-                        rows.append(
-                            {
-                                "index": index + 1,
-                                "label": label,
-                                "ok": ok,
-                                "duration_ms": duration,
-                                "timed_out": result["timed_out"],
-                                "message": result["message"][:128]
-                                if not result["ok"]
-                                else ""
-                                if ok
-                                else checks["last_failure"] or "Expected output missing",
-                                "output": result["output"][-180:],
-                            }
-                        )
-                        rows = rows[-16:]
-                    if result["timed_out"] or (not ok and args.get("fail_fast", False)):
-                        break
-                return {
-                    "planned": total,
-                    "passed": passed,
-                    "failed": failed,
-                    "skipped": total - passed - failed,
-                    "ok": passed == total,
-                    "samples": rows,
-                    "checks": {"total": total_checks, "failed": failed_checks},
-                    "mean_run_ms": round(sum(durations) / len(durations), 2) if durations else None,
-                    "p95_run_ms": sorted(durations)[math.ceil(len(durations) * 0.95) - 1]
-                    if durations
-                    else None,
-                }
-            finally:
-                ctx.sessions.release("*")
+        def resolve():
+            ctx.require_control()
+            return ctx.plans.resolve(args)
 
-        ctx.sessions.reserve("*")
+        config = ctx.gui(resolve)
         try:
-            job = ctx.jobs.start("lua_plan", "Lua test plan", run, exclusive=True)
-        except Exception:
-            ctx.sessions.release("*")
-            raise
-        return {"job_id": job.id, "planned": total}
+            cases = prepare(config)
+        except (ValueError, OSError, LuaError) as exc:
+            raise ToolError(str(exc)) from exc
+
+        def launch():
+            ctx.require_control()
+            if ctx.plans.resolve(args) != config:
+                raise ToolError("Suite changed during preflight")
+            return ctx.plans.start(config, cases, remote=True, name=args.get("suite", ""))
+
+        return ctx.gui(launch)
+
+    def list_suites(args):
+        if "suite" in args:
+            plan = ctx.gui(lambda: ctx.plans.resolve(args))
+            return {"suite": args["suite"], **plan}
+        return ctx.gui(
+            lambda: {
+                "suites": [
+                    {
+                        "name": name,
+                        "cases": len(p["cases"]),
+                        "repeat": p.get("repeat", 1),
+                        "timeout_s": p.get("timeout_s", 10),
+                        "fail_fast": p.get("fail_fast", False),
+                    }
+                    for name, p in ctx.window.activity.suites.items()
+                ],
+                "groups": dict(ctx.window.activity.groups),
+            }
+        )
+
+    add(
+        "bench_list",
+        "List saved test_plan suites and serial slot groups. Pass suite to inspect saved "
+        "script names, order and expectations before running.",
+        list_suites,
+        {"suite": {"type": "string"}},
+    )
+
+    def report(args):
+        return ctx.gui(lambda: ctx.plans.page(args))
+
+    add(
+        "test_report",
+        "Page through the latest suite results, including assertion counts and "
+        "timeline sequence ranges. Pass job_id to guard against a newer run.",
+        report,
+        {"job_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+    )
 
     add(
         "test_plan",
@@ -356,6 +261,10 @@ def register(ctx: McpContext, add: Adder) -> None:
         "writes disabled.",
         plan,
         {
+            "suite": {
+                "type": "string",
+                "description": "Saved suite from bench_list instead of cases.",
+            },
             "cases": {
                 "type": "array",
                 "items": {
@@ -380,7 +289,7 @@ def register(ctx: McpContext, add: Adder) -> None:
             "timeout_s": {"type": "integer"},
             "fail_fast": {"type": "boolean"},
         },
-        ("cases",),
+        (),
         ACCESS_CONTROL,
     )
 

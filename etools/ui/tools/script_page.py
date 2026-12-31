@@ -257,42 +257,30 @@ class ScriptPage(ToolPage):
     # -- tool API ------------------------------------------------------
 
     def bind_flash(self, service) -> None:
-        from etools.ui.tools.script_bridges import FlashLuaBridge, _QueueBridge
+        from etools.ui.tools.script_bridges import FlashLuaBridge
 
-        if not hasattr(self, "_pump"):
-            self._pump = _QueueBridge()
-            self._pump.install(self)
-        self.svc.set_bridge("flash", FlashLuaBridge(service, self._pump))
+        self.svc.set_bridge("flash", FlashLuaBridge(service, self._ensure_pump()))
 
     def bind_serial(self, page) -> None:
-        from etools.ui.tools.script_bridges import SerialLuaBridge, _QueueBridge
+        from etools.ui.tools.script_bridges import SerialLuaBridge
 
-        if not hasattr(self, "_pump"):
-            self._pump = _QueueBridge()
-            self._pump.install(self)
-        self.svc.set_bridge("serial", SerialLuaBridge(page, self._pump))
+        self.svc.set_bridge("serial", SerialLuaBridge(page, self._ensure_pump()))
 
     def bind_net(self, page) -> None:
-        from etools.ui.tools.script_bridges import NetLuaBridge, _QueueBridge
+        from etools.ui.tools.script_bridges import NetLuaBridge
 
-        if not hasattr(self, "_pump"):
-            self._pump = _QueueBridge()
-            self._pump.install(self)
-        self.svc.set_bridge("net", NetLuaBridge(page, self._pump))
+        self.svc.set_bridge("net", NetLuaBridge(page, self._ensure_pump()))
 
     def bind_term(self, page) -> None:
-        from etools.ui.tools.script_bridges import TermLuaBridge, _QueueBridge
+        from etools.ui.tools.script_bridges import TermLuaBridge
 
-        if not hasattr(self, "_pump"):
-            self._pump = _QueueBridge()
-            self._pump.install(self)
-        self.svc.set_bridge("term", TermLuaBridge(page, self._pump))
+        self.svc.set_bridge("term", TermLuaBridge(page, self._ensure_pump()))
 
     def _ensure_pump(self):
         from etools.ui.tools.script_bridges import _QueueBridge
 
         if not hasattr(self, "_pump"):
-            self._pump = _QueueBridge()
+            self._pump = _QueueBridge(self.svc.host.stop_requested)
             self._pump.install(self)
         return self._pump
 
@@ -313,12 +301,9 @@ class ScriptPage(ToolPage):
         self.svc.set_bridge("map", MapLuaBridge(page, self._ensure_pump()))
 
     def bind_can(self, page) -> None:
-        from etools.ui.tools.script_bridges import CanLuaBridge, _QueueBridge
+        from etools.ui.tools.script_bridges import CanLuaBridge
 
-        if not hasattr(self, "_pump"):
-            self._pump = _QueueBridge()
-            self._pump.install(self)
-        self.svc.set_bridge("can", CanLuaBridge(page, self._pump))
+        self.svc.set_bridge("can", CanLuaBridge(page, self._ensure_pump()))
 
     def run_named(self, name: str) -> bool:
         """Run a saved script from another tool page's toolbar."""

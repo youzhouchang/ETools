@@ -243,6 +243,13 @@ class PyOCDDriver(ProbeDriver):
             options["reset_type"] = reset_type
 
         t0 = time.perf_counter()
+        try:
+            from etools.core.device_packs import prepare_target
+
+            prepare_target(target.target_override)
+        except Exception as exc:
+            self._set_state(ConnectionState.ERROR)
+            return self._fail(f"Pack: {exc}", exc)
         session, failure = self._open_session_with_retry(ConnectHelper, probe, options)
         if session is None:
             self._set_state(ConnectionState.ERROR)

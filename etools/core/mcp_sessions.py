@@ -23,7 +23,9 @@ BASE = {"get_overview", "link_status", "dashboard_read", "timeline_read", "trans
 CODEC = {"protobuf_schema", "protobuf_encode", "protobuf_decode", "get_file_roots"}
 PROFILES = {
     "monitor": BASE | {"traffic_read", "traffic_wait_for", "get_errors"},
-    "analysis": BASE | CODEC | {"capture_replay", "can_decode", "util_checksum", "util_convert"},
+    "analysis": BASE
+    | CODEC
+    | {"capture_replay", "can_decode", "frame_inspect", "util_checksum", "util_convert"},
     "probe": BASE
     | {
         "probe_status",

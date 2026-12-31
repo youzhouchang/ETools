@@ -50,6 +50,7 @@ CAN / SSH 终端**工具，并提供地图和可配置仪表盘。
 - 收发区右键「文本样式」：自定义字体 / 字号 / 文字色 / 背景色、5 套配色方案、恢复默认、应用到所有收发区；设置自动保存（串口、网口、MQTT、CAN、终端、RTT / SWO 通用）
 - 常用波特率/校验配置 + DTR/RTS、行尾、发送格式、编码 UTF-8/GBK/Latin-1（参数本地持久化）
 - 发送历史、快捷指令 8 条（`Alt+1…8`）、定时发送、触发应答、发送文件、Modbus RTU 构造器
+- 在「自动化脚本」页可离线检查脚本，点击运行后按行执行。可用 `send "AT#INFO"` 发送文本，`send_hex 01 03` 发送字节，`expect "OK" 1500` 等待回复。运行时固定编码、校验和行尾设置。每次发送会清空上次等待的回复，连续的 `expect` 依次消费已匹配的数据。
 - 分帧合并、数据解释器（u8/u16/u32/f32）、流量统计
 - 帧解析：Serial Studio `/*1,2*/`、数值 JSON、`key=value`、HEX 结构模板；时域 / 频域 / 柱状图
 
@@ -84,7 +85,7 @@ CAN / SSH 终端**工具，并提供地图和可配置仪表盘。
 - 先调用 `get_overview` 查看权限和已创建的链路。串口开关、收发、控制线、Modbus 和流量查询支持 `source=serial` 至 `serial8`，省略串口操作的来源时沿用主串口。`timeline_read` 可按端口和全局游标读取串口、CAN、网络、RTT 及事件标记。`dashboard_read` 提供当前仪表盘数值、单位、告警和数据时效。
 - 在「新建 Agent」中选择监视、协议与回放、探针或串口工具组，给不同客户端分配临时令牌。串口组独占指定槽位的 MCP 收发，诊断数据共享。主令牌保留完整工具集。详见[会话与权限](docs/guide.md#为不同-agent-分配工具)。
 - [协议与回放](docs/guide.md#protobuf-接入与请求统计)支持 `protobuf_schema`、`protobuf_encode`、`protobuf_decode`、`transactions_read` 和 `capture_replay`。开启控制后可用 `protobuf_transact` 收发和 `capture_record` 录制。
-- [调试工作流](docs/guide.md#工作流与自动化测试)提供 `debug_workflow` 上电检查、固件比对和稳定性汇总。主令牌开启控制后可用 `test_plan` 批量执行 Lua 用例，通过 `job_status` 获取报告。
+- [调试工作流](docs/guide.md#工作流与自动化测试)提供 `debug_workflow` 上电检查、固件比对、稳定性汇总和设备组只读诊断。用 `bench_list` 查看工作区，主令牌开启控制后可用 `test_plan` 执行 Lua 套件，通过 `job_status` 查进度，`test_report` 分页取明细。
 - 只读工具（默认可用）：
   - 总览与排错：`get_overview`、`link_status`、`get_app_log`、`log_search`（文本 / 正则 / 级别 / 时间窗）、`get_errors`（带分类、含义和处理建议的最近错误）、`diagnose_connection`（规则化解释“为什么连不上”）、`get_tasks`、`get_file_roots`、`job_status / job_list`。
   - 数据：`traffic_read`（按 `after_seq` 游标增量读取）、`traffic_wait_for`、`can_heartbeats`、`can_decode`（用 DBC 解成物理量）。
@@ -114,6 +115,9 @@ MCP 的「允许控制」「允许危险操作」出于安全**不会被记住**
 - 项目配置可保存串口和探针绑定、工作区、时间轴筛选和触发条件、串口解析模板、信号选择及 Protobuf 设置。
 - 时间轴支持事件标记、跨链路 .etlog 录制与离线回放。双击报文可检查字段、补齐校验或使用 Protobuf 页面在 TextFormat 与 HEX 间转换（已内置编译器和运行时）。
 - **开始 → 并行串口工作区**（Ctrl+Shift+U），最多 8 路串口共享时间轴与录制。视图菜单提供 Protobuf 消息树编辑、DeteXLight 请求统计与 Lua 批量测试。双击波形信号可配置物理量和仪表盘告警。
+- **视图 → 设备协同**（Ctrl+Shift+G）为串口分组。按同一个主机标记比较各设备首次匹配的接收时间，双击结果定位原始报文。可确认后向同组串口分别发送原始 HEX。
+- **视图 → 测试套件**（Ctrl+Shift+J）组合已保存的 Lua 脚本，设置输出断言、轮次、单次超时和失败即停。可导出 CSV 或 JSON。保存项目时包含分组和套件，脚本文件另行提供。
+- **视图 → 协议解析与波形** 支持从采样点反查串口帧和 CAN DBC 信号，用左右键逐点检查，按 Alt+左方向键返回时间轴。MCP 可按时间轴编号调用 `frame_inspect`。
 - 「视图 → 协议解析与波形」支持变长与嵌套结构、Protobuf 载荷、DeteXLight 预设及 CAN DBC 联合波形。Lua 提供 `etools.protobuf` 编解码和 CRC32 封装接口。参见[使用教程](docs/guide.md)和[离线示例](docs/examples)。
 
 - **开始 → 项目配置**：保存当前芯片、固件、串口/网络/CAN/SSH 参数、脚本选择和联调参数；可复制、导入、导出项目 JSON。应用项目之前需断开连接并停止任务。固件和脚本仍使用本机路径/名称，分享配置时需另行提供这些文件。
@@ -236,17 +240,16 @@ sudo apt-get install -y dpkg-dev
 4. 创建 GitHub Release 并上传安装包  
 
 ```bash
-# 1. 改版本号
-# etools/__init__.py: __version__ = "0.2.0"
+# 修改 etools/__init__.py、pyproject.toml 和 CHANGELOG.md，确认功能改动已提交并通过测试
 
-# 2. 提交并打 Tag
-git add etools/__init__.py
+# 提交并仅推送本次版本的标签和当前分支
+git add etools/__init__.py pyproject.toml CHANGELOG.md
 git commit -m "Release v0.2.0"
 git tag v0.2.0
-git push origin main --tags
+git push --atomic origin HEAD refs/tags/v0.2.0
 ```
 
-应用内：启动后自动检查一次；菜单 **帮助 → 检查更新…** 可手动检查（读取 GitHub Releases API）。发现新版本时，弹窗会以 Markdown 渲染更新说明，并支持**下载更新**（下载后按 Release 公布的 SHA-256 校验，不一致则丢弃）；打包版（安装目录 / 便携包 / AppImage）下载完成后可**自动安装并重启**。源码运行时仅下载安装包，需手动升级。
+应用启动后会自动检查一次更新，也可通过 **帮助 → 检查更新…** 手动检查。发现新版本后，可查看发布说明并下载更新。取消下载或校验失败时会丢弃临时文件。支持自动安装的打包版在 SHA-256 校验通过后，会先询问是否安装并重启。发布页未提供校验值或从源码运行时，仅保存安装包，需手动升级。
 
 仓库地址见文首；应用 **帮助 → 关于** 中也有 GitHub 链接入口。
 
@@ -315,7 +318,44 @@ Python 侧通过 `etools.ui.ui_loader.load_form` / `embed_form` 加载，
 | SEGGER J-Link | `jlink` | 依赖 pylink-square |
 | DAP-Link / CMSIS-DAP | `cmsisdap` | 一等公民，最稳 |
 
+MCP 连接时优先使用已绑定的探针。接入多个探针且未绑定时，请通过 `probe_list` 查看 ID，再向 `probe_connect` 传入 `probe_id`。完整 ID 优先匹配，片段只能匹配一个设备。
+
 ## 目标芯片
 
 使用 pyOCD 内置 target 名称（如 `stm32f103rc`、`nrf52840`、`rp2040`），
 也可通过 CMSIS-Pack 扩展更多型号。
+
+### 搜索芯片与补齐项目支持
+
+在「烧录工具 → 设备管理」输入型号。输入时筛选本地列表，按回车或点击「在线搜索」查找设备包。搜索优先使用缓存的在线索引和预置目录。两者均无结果且尚未建立在线索引时，首次搜索会联网建立索引。点击「更新索引」可以主动获取最新目录。
+
+- 搜索至少输入两个字符，最多显示 300 条。可查看内核、Flash、RAM、支持状态和设备包。容量来自设备描述，缺失项显示为 `—`，实际可用容量以芯片手册和链接脚本为准。
+- 单击结果填入安装框，点击「安装 Pack」下载。多个候选包时需要更完整的料号。双击已支持型号将其设为探针 Target。烧录前请核对完整型号，例如 `STM32G474RETx` 对应 `stm32g474retx`。
+- 加载项目或修改 Target 时，探针面板会检查本机支持。若缺包，点击「缺少支持 · 安装」即可按项目型号安装。加载项目本身不会联网、连接探针或写入芯片。项目保存 Target 名，设备包版本由本机管理。
+- 选中已支持型号，按回车、双击或点击「选为目标」。在本地列表的「管理」菜单中可登记自定义型号、隐藏或恢复条目。烧录需要 pyOCD 内置支持或包含对应 Flash 算法的设备包。型号和 Target 以大写显示，通用项保留 `Generic` 和 `Cortex_M`，内部标识仍为 `cortex_m`。
+
+### 离线设备包与版本
+
+- 随应用提供 [STM32G4xx 2.2.0](https://www.keil.arm.com/packs/stm32g4xx_dfp-keil/overview/) 和 [Nordic nRF 8.44.1](https://www.keil.arm.com/packs/nrf_devicefamilypack-nordicsemiconductor/devices/) 原包。授权文本及来源见 [设备包说明](etools/packs/NOTICE.txt)。
+- GD32F10x、GD32F30x、GD32F4xx 和 GD32E50x 预置型号、版本及校验摘要。首次安装预置版本从厂商下载并核对 SHA-256。在线索引中的其他版本通过 pyOCD 的设备包管理器获取。
+- 点击「导入」选择可信的 `.pack`。应用检查包结构、设备信息和 CRC，保留旧版，并启用导入版本。同版本内容不同会被拒绝。校验不能证明来源可信。
+- 点击「已装 Pack」查看预置、已导入和 pyOCD 缓存的版本。选中一行可「导出」原包，或点击「启用版本」切换同系列版本，下一次连接时生效。请先确认许可允许所需的复制和分享。
+- 未指定版本时默认选择该包的最高可解析版本。与 pyOCD 内置 Target 同名时优先使用内置实现。ETools 的离线包及版本选择保存在用户配置目录的 `packs` 下，独立于 pyOCD 命令行缓存。
+
+### 更新设备列表与 pyOCD
+
+- 界面显示当前 pyOCD 版本。「检查更新」按需查询 PyPI 最新稳定版本，不自动修改运行环境。
+- 「刷新」重新扫描本地设备。通过命令行装包后可用此按钮同步。
+- 「更新索引」联网获取可用设备目录。若索引指向新版 Pack，请按型号重新安装对应包。更新索引不会升级 pyOCD。
+- 源码运行时，在启动 ETools 的 Python 环境中执行以下命令。升级后重启应用。
+
+```bash
+python -m pyocd --version
+python -m pyocd pack update
+python -m pyocd pack find STM32G474
+python -m pyocd pack install STM32G474
+python -m pyocd pack show
+python -m pyocd list --targets
+```
+
+需要升级 pyOCD 引擎时，另行执行 `python -m pip install --upgrade pyocd`，再用 `python -m pip check` 检查依赖。打包版使用随应用分发的 pyOCD，需升级到包含新版引擎的 ETools 或在构建环境升级依赖后重新打包。设备包可在界面中单独更新。

@@ -1,16 +1,17 @@
 [project]
 name = "etools"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 description = "ETools — Embedded engineer workbench (MCU flash + serial / network / CAN / SSH tools)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 authors = [{ name = "ETools Contributors" }]
 dependencies = [
     # 6.12.0 extra-decrefs None on every Qt call under Python 3.11 and aborts
     # with "none_dealloc: deallocating None".
     "PySide6>=6.5,<6.12",
     "pyocd>=0.40",
+    "packaging>=23",
     "hidapi>=0.14",
     "pyserial>=3.5",
     "paramiko>=3.0",
@@ -41,6 +42,7 @@ build-backend = "setuptools.build_meta"
 include = ["etools*"]
 
 [tool.setuptools.package-data]
+"etools" = ["packs/*.pack", "packs/*.json", "packs/*.txt"]
 "etools.ui.forms" = ["*.ui"]
 "etools.ui" = ["forms/*.ui", "resources/icons/*.svg"]
 

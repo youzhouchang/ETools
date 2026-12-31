@@ -152,34 +152,6 @@
            </property>
           </widget>
          </item>
-         <item>
-          <widget class="QPushButton" name="removeCustomBtn">
-           <property name="text">
-            <string>删除自定义</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QPushButton" name="hideBtn">
-           <property name="text">
-            <string>隐藏型号</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QPushButton" name="hideVendorBtn">
-           <property name="text">
-            <string>隐藏厂商</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QPushButton" name="unhideAllBtn">
-           <property name="text">
-            <string>恢复隐藏</string>
-           </property>
-          </widget>
-         </item>
         </layout>
        </item>
        <item>
@@ -197,7 +169,7 @@
          <item>
           <widget class="QLineEdit" name="packEdit">
            <property name="placeholderText">
-            <string>Vendor::Part，如 GigaDevice::GD32F103C8</string>
+            <string>芯片型号，如 STM32G474</string>
            </property>
           </widget>
          </item>
@@ -205,6 +177,13 @@
           <widget class="QPushButton" name="installPackBtn">
            <property name="text">
             <string>安装 Pack</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="updatePackBtn">
+           <property name="text">
+            <string>更新索引</string>
            </property>
           </widget>
          </item>

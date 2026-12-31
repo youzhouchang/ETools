@@ -40,3 +40,11 @@ def test_parse_errors_carry_line():
         parse_script("send_hex ZZ")
     with pytest.raises(ScriptError):
         parse_script("send AT")
+
+
+def test_hash_in_quoted_strings_and_time_limits():
+    cmds = parse_script('send "AT#ID" # query\nexpect "# " 50 # shell prompt')
+    assert [c.text for c in cmds] == ["AT#ID", "# "]
+    for source in ['expect ""', 'send ""', 'wait 2147483648', 'expect "ok" 2147483648']:
+        with pytest.raises(ScriptError):
+            parse_script(source)

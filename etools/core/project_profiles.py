@@ -70,6 +70,9 @@ def validate(payload: dict) -> dict:
 def validate_workspace(ws):
     if not isinstance(ws, dict):
         raise ValueError("Invalid workspace")
+    from etools.core.bench_plan import validate_bench
+
+    validate_bench(ws)
     timeout = ws.get("request_timeout", 500)
     if type(timeout) is not int or not 1 <= timeout <= 60000:
         raise ValueError("Invalid request timeout")

@@ -73,6 +73,10 @@ class ProgramPage(ToolPage):
         self.target_info_panel = TargetInfoPanel()
         self.hex_preview = HexPreviewPanel()
         self.device_manager = DeviceManagerPanel()
+        self.probe_panel.missing_pack.clicked.connect(self._install_missing)
+        self.device_manager.busy_changed.connect(self.probe_panel.missing_pack.setDisabled)
+        self.probe_panel.missing_pack.setDisabled(self.device_manager.busy)
+        self.device_manager.target_selected.connect(self._select_device)
         self.rtt_panel = RttPanel()
         self.swo_panel = SwvPanel()
         self.variable_monitor = VariableMonitorPanel()
@@ -254,6 +258,7 @@ class ProgramPage(ToolPage):
                 set_tab_icon(self.main_tabs, i, icon)
         for panel in (
             self.probe_panel,
+            self.log_panel,
             self.flash_panel,
             self.target_info_panel,
             self.hex_preview,
@@ -267,6 +272,18 @@ class ProgramPage(ToolPage):
         ):
             if hasattr(panel, "retranslate"):
                 panel.retranslate()
+
+    def _select_device(self, name):
+        if self.probe_panel.target_combo.isEnabled():
+            self.probe_panel.restore_target(name)
+        else:
+            self.device_manager.hint.setText(tr("project.disconnect"))
+
+    def _install_missing(self):
+        self.goto_tab("devices")
+        name = self.probe_panel.build_target_info().target_override
+        self.device_manager.pack_edit.setText(name)
+        self.device_manager.install_pack_btn.click()
 
     def goto_tab(self, keyword: str) -> None:
         """Switch to a tab by id (``hex``, ``flash``, ``rtt``…), independent of UI language."""

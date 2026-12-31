@@ -21,6 +21,8 @@ elif sys.platform=="win32":
 
 # Qt Designer forms + UI icons
 datas = [
+    (str(project_root / "LICENSE"), "."),
+    (str(project_root / "etools" / "packs"), "etools/packs"),
     (str(project_root / "etools" / "mcp_stdio.py"), "etools"),
     (str(project_root / "etools" / "ui" / "forms"), "etools/ui/forms"),
     (
@@ -47,6 +49,14 @@ datas += copy_metadata("pyocd")
 datas += collect_data_files("grpc_tools", includes=["_proto/**/*.proto"])
 datas.append((str(project_root / "docs" / "examples"), "docs/examples"))
 binaries = []
+if sys.platform.startswith("linux"):
+    # Qt can pull in system OpenSSL first. Prefer the pair linked by this
+    # interpreter's _ssl extension (notably when the venv is based on Conda).
+    import _ssl
+    from PyInstaller.depend.bindepend import get_imports
+
+    binaries += [(path, ".") for name, path in get_imports(_ssl.__file__)
+                 if path and name.startswith(("libssl.so.", "libcrypto.so."))]
 
 hiddenimports = [
     "grpc_tools._protoc_compiler",

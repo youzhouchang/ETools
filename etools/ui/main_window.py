@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QSignalBlocker, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -75,19 +75,18 @@ class _TrafficBadge(QWidget):
         self.clear_btn.setToolTip(text)
 
 
-class _UpdateChecker(QObject):
-    """Background GitHub Releases lookup."""
+class _UpdateChecker(QThread):
+    """One blocking lookup, with the Qt object owned by the GUI thread."""
 
-    finished = Signal(object)  # UpdateInfo | None
+    result = None
 
     def run(self) -> None:
-        from etools.core.updater import check_for_update
-
         try:
-            self.finished.emit(check_for_update())
+            from etools.core.updater import check_for_update
+
+            self.result = check_for_update()
         except Exception:
             log.exception("update check crashed")
-            self.finished.emit(None)
 
 
 class MainWindow(QMainWindow):
@@ -113,8 +112,7 @@ class MainWindow(QMainWindow):
         self._probe_timer = QTimer(self)
         self._probe_timer.setInterval(2500)
         self._probe_timer.timeout.connect(self._hotplug_tick)
-        self._update_thread: QThread | None = None
-        self._update_worker: _UpdateChecker | None = None
+        self._update_thread: _UpdateChecker | None = None
         self._update_silent = True
 
         self._build_ui()
@@ -258,7 +256,7 @@ class MainWindow(QMainWindow):
             get_config().extra["workspace"] = {}
             log.warning("Ignored invalid workspace settings")
         self._restore_trigger(get_config().extra.get("workspace", {}))
-        self.fleet.restore(get_config().extra.get("workspace", {}).get("ports", {}))
+        self._restore_bench(get_config().extra.get("workspace", {}))
         self.task_badge = QPushButton()
         self.task_badge.setToolTip(tr("activity.title"))
         self.task_badge.clicked.connect(lambda: self._show_activity(1))
@@ -359,14 +357,13 @@ class MainWindow(QMainWindow):
 
     def _restore_trigger(self, ws):
         self.script_page.svc.host.protobuf_schema = ws.get("schema", "")
-        from etools.core.proto_codec import DETEX_LAYOUT
+        from etools.core.proto_codec import DETEX_LAYOUT, DETEX_PACKAGE, message_class
         from etools.core.transactions import Transactions
 
         self.activity.pairs = Transactions(ws.get("request_timeout", 500))
         self.activity._values.clear()
         self.activity.set_layout()
-        if ws.get("layout") and ws["layout"] != DETEX_LAYOUT:
-            from etools.core.proto_codec import message_class
+        if ws.get("layout"):
             from etools.core.protocol_lab import WireDecoder
 
             options = (
@@ -377,15 +374,18 @@ class MainWindow(QMainWindow):
             )
             try:
                 WireDecoder(*options)
+                message = (
+                    DETEX_PACKAGE + "DeviceMessage"
+                    if options[0].strip() == DETEX_LAYOUT
+                    else ws.get("message", "")
+                )
                 cls = (
-                    message_class(ws.get("schema", ""), ws.get("message", ""))
-                    if "pb[" in ws["layout"]
-                    else None
+                    message_class(ws.get("schema", ""), message) if "pb[" in ws["layout"] else None
                 )
                 self.activity.set_layout(options, cls)
             except ValueError:
                 log.warning("Protocol layout unavailable")
-        if ws.get("layout") == DETEX_LAYOUT and ws.get("schema"):
+        if ws.get("layout", "").strip() == DETEX_LAYOUT and ws.get("schema"):
             try:
                 self.activity.pairs.configure(ws["schema"])
             except ValueError:
@@ -408,6 +408,8 @@ class MainWindow(QMainWindow):
         studio = self.serial_page.studio
         ws.update(
             ports=self.fleet.snapshot(),
+            groups=dict(self.activity.groups),
+            suites=dict(self.activity.suites),
             tool=self.shell.current_tool,
             rail=self.shell._rail_collapsed,
             tab=self.serial_page.work_tabs.currentIndex(),
@@ -418,10 +420,17 @@ class MainWindow(QMainWindow):
         )
         cfg.extra["workspace"] = ws
 
+    def _restore_bench(self, ws):
+        self.fleet.restore(ws.get("ports", {}))
+        self.activity.groups = dict(ws.get("groups", {}))
+        self.activity.suites = dict(ws.get("suites", {}))
+
     def _apply_workspace(self, ws):
         self._restore_trigger(ws)
-        self.fleet.restore(ws.get("ports", {}))
+        self._restore_bench(ws)
         self.activity.timeline.clear()
+        self.mcp_service.plans.report = {}
+        self.mcp_service.plans.changed.emit()
         panel = self.probe_panel
         panel.bound_uid = get_config().extra.get("bound_probe_uid", "")
         blocker = QSignalBlocker(panel.pin_probe)
@@ -521,6 +530,12 @@ class MainWindow(QMainWindow):
         m_view.addAction("Protobuf", lambda: self._show_activity(3))
         m_view.addAction(tr("bench.txns"), lambda: self._show_activity(4))
         m_view.addAction(tr("bench.batch"), lambda: self._show_activity(5))
+        m_view.addAction(tr("bench.suites"), lambda: self._show_activity(6)).setShortcut(
+            "Ctrl+Shift+J"
+        )
+        m_view.addAction(tr("bench.groups"), lambda: self._show_activity(7)).setShortcut(
+            "Ctrl+Shift+G"
+        )
         m_view.addSeparator()
         m_view.addAction(a_hex)
         m_view.addAction(a_eye)
@@ -605,28 +620,26 @@ class MainWindow(QMainWindow):
     def _check_updates(self, silent: bool = False) -> None:
         if getattr(self, "_close_approved", False):
             return
-        if self._update_thread is not None and self._update_thread.isRunning():
+        # Keep the reference until the queued finished callback runs, including
+        # the interval after run() returns and before the GUI processes it.
+        if self._update_thread is not None:
             return
         if not silent:
             self._log(tr("update.checking"))
 
-        thread = QThread(self)
-        worker = _UpdateChecker()
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.finished.connect(self._on_update_result)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._clear_update_thread)
+        thread = _UpdateChecker(self)
+        thread.finished.connect(self._finish_update_check)
         self._update_thread = thread
-        self._update_worker = worker
         self._update_silent = silent
         thread.start()
 
-    def _clear_update_thread(self) -> None:
+    def _finish_update_check(self) -> None:
+        thread = self._update_thread
+        if thread is None:
+            return
         self._update_thread = None
-        self._update_worker = None
+        thread.deleteLater()
+        self._on_update_result(thread.result)
 
     def _on_update_result(self, info) -> None:
         if getattr(self, "_close_approved", False):
@@ -831,6 +844,16 @@ class MainWindow(QMainWindow):
             ("diag.title", tr("diag.title"), self._show_diag),
             ("project.title", tr("project.title"), self._show_projects),
             ("workflow.title", tr("workflow.title"), self._show_workflow),
+            *[
+                (key, tr(key), lambda i=i: self._show_activity(i))
+                for i, key in (
+                    (0, "activity.timeline"),
+                    (2, "lab.lab"),
+                    (4, "bench.txns"),
+                    (6, "bench.suites"),
+                    (7, "bench.groups"),
+                )
+            ],
         ]
         CommandPalette(commands, self).exec()
 
@@ -862,7 +885,7 @@ class MainWindow(QMainWindow):
             ):
                 page.persist_prefs()
             cfg = get_config()
-            cfg.default_target = str(self.probe_panel.target_combo.currentData() or "cortex_m")
+            cfg.default_target = self.probe_panel.build_target_info().target_override
             cfg.default_connect_mode = str(self.probe_panel.mode_combo.currentData() or "halt")
             cfg.last_firmware = self.flash_panel.firmware_path()
             cfg.verify_after_program = self.flash_panel.verify_check.isChecked()
@@ -879,7 +902,7 @@ class MainWindow(QMainWindow):
             dialog = getattr(self, "_activity_dialog", None)
             if (
                 any(t.key != "scan" for t in self.activity.tasks())
-                or (dialog and dialog.capture.offline is not None)
+                or (dialog and (dialog.capture.offline is not None or dialog.groups.active))
                 or any(p.is_open or p._retry_port for p in self.fleet.sessions())
                 or self.workflow_active
                 or self.rtt_panel._reader.running
@@ -914,8 +937,9 @@ class MainWindow(QMainWindow):
             cfg = get_config()
             self.flash_panel.fw_edit.setText(cfg.last_firmware)
             self.flash_panel.verify_check.setChecked(cfg.verify_after_program)
+            self.probe_panel.restore_target(cfg.default_target)
+            self.probe_panel.check_support()
             for combo, value in (
-                (self.probe_panel.target_combo, cfg.default_target),
                 (self.probe_panel.mode_combo, cfg.default_connect_mode),
                 (self.probe_panel.protocol_combo, cfg.extra.get("wire_protocol", "swd")),
                 (self.probe_panel.reset_combo, cfg.extra.get("reset_type", "default")),
@@ -1133,12 +1157,17 @@ class MainWindow(QMainWindow):
         self.serial_page._hotplug.stop()
         self.serial_page.stop_retry()
         self.serial_page._cancel_transfer()
+        script_running = self.script_page.svc.running or not self.script_page.svc.host.wait(0)
+        if script_running:
+            self.script_page.svc.stop()
         update_running = self._update_thread is not None and self._update_thread.isRunning()
         tasks_running = self.task_manager.any_running()
         self.activity.stop_recording()
         if (
             any(runner.busy for runner in runners)
+            or script_running
             or update_running
+            or self.device_manager.job_running
             or tasks_running
             or self.activity.recorder is not None
         ):

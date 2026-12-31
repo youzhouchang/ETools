@@ -16,7 +16,8 @@ class _QueueBridge:
     via `submit` and blocks until the main thread runs them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, stopped: Callable[[], bool] = lambda: False) -> None:
+        self._stopped = stopped
         self._jobs: queue.Queue[tuple[Callable[[], Any], Future]] = queue.Queue()
         self._armed = False
 
@@ -44,6 +45,8 @@ class _QueueBridge:
             if not future.set_running_or_notify_cancel():
                 continue
             try:
+                if self._stopped():
+                    raise RuntimeError("script stopped")
                 future.set_result(fn())
             except Exception as exc:  # noqa: BLE001
                 future.set_exception(exc)
@@ -73,43 +76,82 @@ class _QueueBridge:
             raise
 
 
+def _expect_bytes(read, needle, timeout_ms):
+    deadline = time.monotonic() + max(1, int(timeout_ms)) / 1000.0
+    pattern = needle.encode("utf-8", errors="replace")
+    tail = b""
+    while time.monotonic() < deadline:
+        # Each read runs through the stop-aware GUI pump.
+        chunk = tail + read()
+        if pattern in chunk:
+            return True
+        tail = chunk[1 - len(pattern) :] if len(pattern) > 1 else b""
+        time.sleep(0.03)
+    return False
+
+
 class SerialLuaBridge:
-    """Lua ``serial.*`` backed by the SerialPage."""
+    """Bind all Lua I/O to the handle seen on the GUI thread at script start."""
 
     def __init__(self, page, pump: _QueueBridge) -> None:
         self._page = page
         self._pump = pump
 
+    def script_started(self):
+        self._key = self._page.connection_key()
+        self._start = self._since = self._page.lua_rx_cursor
+
+    def _check_connection(self):
+        if self._page.connection_key() != self._key:
+            raise RuntimeError("Serial connection changed")
+
     def opened(self) -> bool:
-        return bool(self._pump.submit(lambda: self._page.lua_opened()))
+        def check():
+            self._check_connection()
+            return self._key is not None
 
-    def send(self, text: str) -> bool:
-        return self._pump.submit(lambda: self._page.lua_send_text(text))
+        return self._pump.submit(check)
 
-    def send_hex(self, text: str) -> bool:
-        return self._pump.submit(lambda: self._page.lua_send_text(text, force_hex=True))
+    def _send(self, enqueue):
+        def submit():
+            self._check_connection()
+            if self._key is None:
+                return False
+            cursor = self._page.lua_rx_cursor
+            request = enqueue()
+            if request is None:
+                return False
+            self._since = cursor
+            return request
 
-    def write(self, raw: bytes) -> bool:
-        return self._pump.submit(lambda: self._page.lua_write(raw))
+        return self._pump.submit(submit)
+
+    def send(self, text: str):
+        return self._send(lambda: self._page.enqueue_text(text, record_history=True))
+
+    def send_hex(self, text: str):
+        return self._send(
+            lambda: self._page.enqueue_text(text, record_history=True, force_hex=True)
+        )
+
+    def write(self, raw: bytes):
+        return self._send(lambda: self._page.enqueue_write(raw))
+
+    def _read(self, size, *, expect=False):
+        def take():
+            self._check_connection()
+            return self._page.lua_take_rx(size, since=self._since if expect else self._start)
+
+        return self._pump.submit(take, timeout=5.0)
 
     def recv(self, max_bytes: int = 4096) -> str:
-        data = self._pump.submit(lambda: self._page.lua_take_rx(int(max_bytes)))
-        return bytes(data or b"").decode("latin-1", errors="replace")
+        return self._read(int(max_bytes)).decode("latin-1", errors="replace")
 
     def plot(self, kind: str, payload) -> int:
         return int(self._pump.submit(lambda: self._page.lua_plot(kind, payload)))
 
     def expect(self, needle: str, timeout_ms: int = 2000) -> bool:
-        deadline = time.monotonic() + max(1, int(timeout_ms)) / 1000.0
-        needle_b = needle.encode("utf-8", errors="replace")
-        buf = bytearray()
-        while time.monotonic() < deadline:
-            chunk = self._pump.submit(lambda: self._page.lua_take_rx(4096), timeout=5.0)
-            buf.extend(chunk or b"")
-            if needle_b in buf:
-                return True
-            time.sleep(0.03)
-        return False
+        return _expect_bytes(lambda: self._read(4096, expect=True), needle, timeout_ms)
 
 
 class NetLuaBridge:
@@ -131,16 +173,11 @@ class NetLuaBridge:
         return int(self._pump.submit(lambda: self._page.lua_plot(kind, payload)))
 
     def expect(self, needle: str, timeout_ms: int = 2000) -> bool:
-        deadline = time.monotonic() + max(1, int(timeout_ms)) / 1000.0
-        needle_b = needle.encode("utf-8", errors="replace")
-        buf = bytearray()
-        while time.monotonic() < deadline:
-            chunk = self._pump.submit(lambda: self._page.lua_take_rx(4096), timeout=5.0)
-            buf.extend(chunk or b"")
-            if needle_b in buf:
-                return True
-            time.sleep(0.03)
-        return False
+        return _expect_bytes(
+            lambda: self._pump.submit(lambda: self._page.lua_take_rx(4096), timeout=5.0),
+            needle,
+            timeout_ms,
+        )
 
 
 class TermLuaBridge:
